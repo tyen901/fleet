@@ -28,10 +28,10 @@ not supported.
 
 ### Operation progress
 
-Sync shows separate download and patch bars. Download progress counts remote
-payload bytes against the total Flux computes after resolving local reuse. Patch progress counts changed file output as it is rebuilt. Task metrics
-report network throughput and logical disk reads plus writes, with an estimated
-time remaining while output is being written.
+The desktop sync row shows one progress bar for changed-file assembly. Download
+throughput and combined disk reads and writes appear below it, along with an
+estimated time remaining based on assembly throughput. Rates refresh once per
+second using up to six seconds of recent activity.
 
 Checking for updates uses an indeterminate progress bar that clears as soon
 as the check finishes. **Validate files** rescans and hashes local files.

@@ -144,68 +144,42 @@
 }
 
 /* Task progress */
-.profile-operation {
-  display: grid;
-  gap: var(--space-3);
-  padding-top: var(--space-1);
-}
-
-.operation-usage {
-  flex: 0 0 auto;
-  display: grid;
-  grid-template-columns: minmax(12ch, max-content) var(--space-4);
-  font-size: var(--text-label);
-  gap: var(--space-1);
-  text-align: right;
-  align-items: center;
-}
-.operation-usage__value {
-  color: var(--clr-text-tertiary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.operation-usage__icon {
-  width: var(--space-4);
-  height: var(--space-4);
-  color: var(--clr-accent);
-}
-.operation-usage__icon--disk {
-  color: var(--clr-success-text);
-}
 .operation-work {
   display: grid;
   gap: var(--space-1);
+  padding-top: var(--space-1);
+  font-variant-numeric: tabular-nums;
 }
 
-.operation-work__heading {
-  display: flex;
-  justify-content: space-between;
+.operation-work__percent {
+  justify-self: end;
+  font-size: var(--text-label);
+  font-weight: var(--weight-medium);
+}
+
+.operation-work__footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
   gap: var(--space-2);
-  font-size: var(--text-label);
-}
-
-.operation-work__value,
-.profile-operation__eta {
   color: var(--clr-text-tertiary);
-  font-size: var(--text-label);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
+  font-size: var(--text-caption);
+  white-space: nowrap;
 }
 
-.operation-work__bar {
+.operation-work__rates {
   display: flex;
-  align-items: center;
   gap: var(--space-2);
 }
 
-.operation-work__bar > .progress-bar {
-  flex: 1 1 0;
+.operation-work__rate {
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.operation-work--patch {
-  --clr-accent: var(--clr-success-text);
+.operation-work__rate-value {
+  color: var(--clr-text-secondary);
 }
 
 .operation-reveal {
@@ -220,23 +194,6 @@
   min-height: 0;
   overflow: hidden;
 }
-.usage-pulse {
-  animation: usage-pulse 1.8s ease-in-out infinite;
-}
-.usage-pulse--second {
-  animation-delay: 250ms;
-}
-.usage-pulse--third {
-  animation-delay: 500ms;
-}
-.usage-blink {
-  animation: usage-pulse 1.5s ease-in-out infinite;
-}
-@keyframes usage-pulse {
-  50% {
-    opacity: 0.3;
-  }
-}
 @starting-style {
   .operation-reveal {
     grid-template-rows: 0fr;
@@ -246,10 +203,5 @@
 @media (prefers-reduced-motion: reduce) {
   .operation-reveal {
     transition: none;
-  }
-
-  .usage-pulse,
-  .usage-blink {
-    animation: none;
   }
 }

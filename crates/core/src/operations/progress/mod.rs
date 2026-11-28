@@ -1,10 +1,13 @@
+mod rates;
+
 use super::{
     OperationProgressEvent, OperationPublisher, OperationStage, ProgressTrack, ProgressTrackKind,
     TaskUsage,
 };
 use flux::{Phase, Progress, ProgressMonitor};
+use rates::{RateWindow, TransferRates};
 use std::{future::Future, time::Duration};
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::time::{interval, Instant, MissedTickBehavior};
 
 const REFRESH: Duration = Duration::from_millis(100);
 
@@ -14,26 +17,30 @@ pub(super) async fn observe<T, E>(
 ) -> Result<T, E> {
     let mut refresh = interval(REFRESH);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    publish(publisher, monitor.sample());
+    let mut rates = RateWindow::default();
+    let mut publish = |sample| {
+        let rates = rates.sample(Instant::now(), sample);
+        if let Some(event) = materialization_progress(sample, rates) {
+            publisher.progress(event);
+        }
+    };
+    publish(monitor.sample());
     tokio::pin!(run);
     loop {
         tokio::select! {
             result = &mut run => {
-                if result.is_ok() { publish(publisher, monitor.sample()); }
+                if result.is_ok() { publish(monitor.sample()); }
                 return result;
             }
-            _ = refresh.tick() => publish(publisher, monitor.sample()),
+            _ = refresh.tick() => publish(monitor.sample()),
         }
     }
 }
 
-fn publish(publisher: &OperationPublisher, sample: Progress) {
-    if let Some(event) = materialization_progress(sample) {
-        publisher.progress(event);
-    }
-}
-
-fn materialization_progress(sample: Progress) -> Option<OperationProgressEvent> {
+fn materialization_progress(
+    sample: Progress,
+    rates: TransferRates,
+) -> Option<OperationProgressEvent> {
     let bytes_staged = sample.space.is_some_and(|space| {
         space.changed_files > 0 && sample.assembled_bytes == space.output_bytes
     });
@@ -69,16 +76,12 @@ fn materialization_progress(sample: Progress) -> Option<OperationProgressEvent> 
         Vec::new()
     };
     let usage = TaskUsage {
-        network_bytes_per_sec: sample.rates.download_bytes_per_second.round() as u64,
-        disk_bytes_per_sec: (sample.rates.read_bytes_per_second
-            + sample.rates.write_bytes_per_second)
-            .round() as u64,
+        network_bytes_per_sec: rates.network,
+        disk_bytes_per_sec: rates.disk,
         eta_seconds: sample.space.and_then(|space| {
             let remaining = space.output_bytes.saturating_sub(sample.assembled_bytes);
-            (sample.phase == Phase::Assembling
-                && remaining > 0
-                && sample.rates.write_bytes_per_second > 0.0)
-                .then(|| (remaining as f64 / sample.rates.write_bytes_per_second).ceil() as u64)
+            (sample.phase == Phase::Assembling && remaining > 0 && rates.assembly > 0.0)
+                .then(|| (remaining as f64 / rates.assembly).ceil() as u64)
         }),
     };
     Some(OperationProgressEvent {
@@ -147,9 +150,8 @@ where
 mod tests {
     use super::*;
 
-    #[test]
-    fn scan_handoff_and_pending_publication_have_distinct_progress() {
-        let mut sample = Progress {
+    fn sample() -> Progress {
+        Progress {
             phase: Phase::Planning,
             space: None,
             downloaded_bytes: 0,
@@ -159,8 +161,14 @@ mod tests {
             published_files: 0,
             deleted_entries: 0,
             rates: Default::default(),
-        };
-        let planning = materialization_progress(sample).unwrap();
+        }
+    }
+
+    #[test]
+    fn scan_handoff_and_pending_publication_have_distinct_progress() {
+        let event = |sample| materialization_progress(sample, TransferRates::default()).unwrap();
+        let mut sample = sample();
+        let planning = event(sample);
         assert_eq!(planning.stage, OperationStage::Planning);
         assert!(planning.tracks.is_empty());
 
@@ -171,13 +179,10 @@ mod tests {
         });
         sample.phase = Phase::Assembling;
         sample.assembled_bytes = 10;
-        assert_eq!(
-            materialization_progress(sample).unwrap().stage,
-            OperationStage::Sync
-        );
+        assert_eq!(event(sample).stage, OperationStage::Sync);
         sample.assembled_bytes = 20;
         sample.published_files = 1;
-        let publishing = materialization_progress(sample).unwrap();
+        let publishing = event(sample);
         assert_eq!(publishing.stage, OperationStage::Publishing);
         let files = publishing
             .tracks
@@ -186,14 +191,39 @@ mod tests {
             .unwrap();
         assert_eq!((files.done, files.total), (1, Some(2)));
         sample.published_files = 2;
-        assert_eq!(
-            materialization_progress(sample).unwrap().stage,
-            OperationStage::Publishing
-        );
+        assert_eq!(event(sample).stage, OperationStage::Publishing);
         sample.phase = Phase::Reconciling;
-        assert_eq!(
-            materialization_progress(sample).unwrap().stage,
-            OperationStage::Finalizing
-        );
+        assert_eq!(event(sample).stage, OperationStage::Finalizing);
+    }
+
+    #[test]
+    fn transfer_rates_smooth_bursts_and_eta_uses_assembled_output() {
+        let start = Instant::now();
+        let mut window = RateWindow::default();
+        let mut sample = sample();
+        let mut record = |millis, progress| {
+            let rates = window.sample(start + Duration::from_millis(millis), progress);
+            materialization_progress(progress, rates).unwrap().usage
+        };
+        record(0, sample);
+        sample.phase = Phase::Assembling;
+        sample.space = Some(flux::SpaceEstimate {
+            output_bytes: 9_000,
+            ..Default::default()
+        });
+        record(100, sample);
+        sample.downloaded_bytes = 600;
+        sample.read_bytes = 150;
+        sample.written_bytes = 450;
+        sample.assembled_bytes = 900;
+        assert_eq!(record(200, sample), TaskUsage::default());
+
+        let first = record(1_100, sample);
+        assert_eq!(first.network_bytes_per_sec, 545);
+        assert_eq!(first.disk_bytes_per_sec, 545);
+        assert_eq!(first.eta_seconds, Some(10));
+        assert_eq!(record(1_200, sample), first);
+        assert_eq!(record(6_100, sample).network_bytes_per_sec, 100);
+        assert_eq!(record(7_100, sample), TaskUsage::default());
     }
 }
