@@ -270,6 +270,7 @@ impl Inspection<'_> {
                 private |= only_private;
                 visible |= !only_private;
             } else if meta.is_file() {
+                self.progress.found(meta.len());
                 visible = true;
                 if !self.goal.files().contains_key(&path) {
                     self.exact = false;

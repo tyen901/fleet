@@ -4,6 +4,13 @@ use fleet_core::{
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::collections::BTreeMap;
 
+fn counts_files(kind: ProgressTrackKind) -> bool {
+    matches!(
+        kind,
+        ProgressTrackKind::DiscoveredFiles | ProgressTrackKind::PublishedFiles
+    )
+}
+
 fn print_plain_event(ev: &OperationSessionEvent, previous: &mut Option<OperationStage>) {
     let stage = match &ev.kind {
         OperationSessionEventKind::Stage { stage } => Some(*stage),
@@ -20,7 +27,7 @@ fn print_plain_event(ev: &OperationSessionEvent, previous: &mut Option<Operation
             .tracks
             .iter()
             .map(|track| {
-                let unit = if track.kind == ProgressTrackKind::PublishedFiles {
+                let unit = if counts_files(track.kind) {
                     "files"
                 } else {
                     "bytes"
@@ -60,6 +67,8 @@ pub fn spawn_flow_printer(
             .expect("valid file template");
         let planning =
             ProgressStyle::with_template("{msg} {bytes}").expect("valid planning template");
+        let found_files =
+            ProgressStyle::with_template("{msg}: {pos}").expect("valid file count template");
         let phase = mp.add(ProgressBar::new_spinner());
         if !plain {
             phase.set_style(spinner);
@@ -95,15 +104,16 @@ pub fn spawn_flow_printer(
                                 .entry(track.kind)
                                 .or_insert_with(|| mp.add(ProgressBar::new(0)));
                             pb.set_message(track.kind.label());
+                            let file_count = counts_files(track.kind);
+                            let style = match (track.total, file_count) {
+                                (Some(_), true) => &files,
+                                (Some(_), false) => &bar,
+                                (None, true) => &found_files,
+                                (None, false) => &planning,
+                            };
+                            pb.set_style(style.clone());
                             if let Some(total) = track.total {
-                                pb.set_style(if track.kind == ProgressTrackKind::PublishedFiles {
-                                    files.clone()
-                                } else {
-                                    bar.clone()
-                                });
                                 pb.set_length(total);
-                            } else {
-                                pb.set_style(planning.clone());
                             }
                             pb.set_position(track.done);
                         }

@@ -106,17 +106,28 @@ pub(crate) fn ProfileOperation(active: ActiveOperationState) -> Element {
             (_, OperationStage::Finalizing) => t!("finishing"),
             _ => t!("syncing"),
         };
-        let lane = track(ProgressTrackKind::LocalCheck)
-            .filter(|_| scanning)
-            .map(|scan| {
-                measured_lane(
-                    scan,
-                    t!("scan-read"),
-                    Some(progress.usage.disk_bytes_per_sec),
-                    ProgressTone::Work,
-                )
-            })
-            .unwrap_or_default();
+        let lane = if !scanning {
+            ProgressLane::default()
+        } else if let Some(scan) = track(ProgressTrackKind::LocalCheck) {
+            let speed = progress.usage.disk_bytes_per_sec;
+            measured_lane(
+                scan,
+                t!("scan-read"),
+                (speed > 0).then_some(speed),
+                ProgressTone::Work,
+            )
+        } else {
+            let amount = track(ProgressTrackKind::DiscoveredFiles)
+                .zip(track(ProgressTrackKind::DiscoveredBytes))
+                .map(|(files, bytes)| {
+                    t!("scan-discovery-amount", files: files.done, bytes: format_bytes(bytes.done))
+                });
+            ProgressLane {
+                label: Some(t!("scan-finding-files")),
+                amount,
+                ..Default::default()
+            }
+        };
         (label, lane.percent, vec![lane])
     };
 

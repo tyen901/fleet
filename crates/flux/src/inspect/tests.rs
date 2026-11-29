@@ -32,6 +32,8 @@ async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
         .expect("sync required");
     assert_eq!(bytes.sample().bytes_read, data.len() as u64);
     assert_eq!(bytes.sample().total_bytes, Some(data.len() as u64));
+    assert_eq!(bytes.sample().files_found, 1);
+    assert_eq!(bytes.sample().bytes_found, data.len() as u64);
     let outcome = cold.materialize(Default::default()).0.await.unwrap();
     assert_eq!(outcome.fetched_bytes, 0);
     assert_eq!(fs::read(dir.path().join("installed")).unwrap(), data);
@@ -43,6 +45,11 @@ async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
         .expect("sync required");
     assert_eq!(bytes.sample().bytes_read, 0);
     assert_eq!(bytes.sample().total_bytes, Some(0));
+    assert_eq!(bytes.sample().files_found, 2);
+    assert_eq!(
+        bytes.sample().bytes_found,
+        (data.len() + b"unneeded donor".len()) as u64
+    );
     let outcome = warm.materialize(Default::default()).0.await.unwrap();
     assert_eq!((outcome.deleted_entries, outcome.written_bytes), (1, 0));
     assert!(verify(request, CancellationToken::new(), bytes.clone())

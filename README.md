@@ -28,9 +28,10 @@ not supported.
 
 ### Operation progress
 
-The desktop shows local scan progress after it discovers which files need to be
-read. The scan reports bytes read, read speed and time remaining when a rate is
-available. A search for reusable data in extra files can revise the scan total.
+While Fleet walks the folder, it shows how many files it has found and their
+combined size. Once reads begin, it reports bytes read, read speed and time
+remaining as measurements become available. A search for reusable data in extra
+files can revise the read total.
 
 Desktop tasks use the shared progress component. The task heading sets one
 13 px font style for the task label, centered percentage, and right-aligned ETA.
@@ -38,10 +39,10 @@ Lanes are 32 px tall and use the same 13 px type role for the label on the left,
 amount in the center, and rate on the right. Tasks supply as many lanes as they
 need and can omit measurements they do not have yet.
 
-Scan and verification show one Read lane. Sync shows equal-height Download and
-Patch lanes that fill independently. Patch tracks changed-file assembly and
-drives the overall percentage and ETA. Rates refresh once per second using
-recent activity over a six-second window.
+Scan and verification use one lane for discovery and reads. Sync shows
+equal-height Download and Patch lanes that fill independently. Patch tracks
+changed-file assembly and drives the overall percentage and ETA. Rates refresh
+once per second using recent activity over a six-second window.
 
 Checking for updates uses an indeterminate progress bar that clears as soon
 as the check finishes. **Validate files** rescans and hashes local files.

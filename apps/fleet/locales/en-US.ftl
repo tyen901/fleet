@@ -68,6 +68,12 @@ finishing = Finishing
 download-rate = Download
 patch-rate = Patch
 scan-read = Read
+scan-finding-files = Finding files
+scan-discovery-amount =
+    { $files ->
+        [one] { $files } file · { $bytes }
+       *[other] { $files } files · { $bytes }
+    }
 operation-byte-progress = { $done } / { $total }
 game = Game
 general = General

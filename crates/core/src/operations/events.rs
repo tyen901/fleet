@@ -56,6 +56,8 @@ impl OperationStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProgressTrackKind {
     LocalCheck,
+    DiscoveredFiles,
+    DiscoveredBytes,
     Patch,
     Download,
     PublishedFiles,
@@ -84,6 +86,8 @@ impl ProgressTrackKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::LocalCheck => "Local check",
+            Self::DiscoveredFiles => "Files found",
+            Self::DiscoveredBytes => "Data found",
             Self::Patch => "Patch",
             Self::Download => "Download",
             Self::PublishedFiles => "Published",

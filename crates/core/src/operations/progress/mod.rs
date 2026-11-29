@@ -122,6 +122,32 @@ where
 }
 
 fn scan_progress(sample: ScanSample, bytes_per_second: u64) -> OperationProgressEvent {
+    if sample.total_bytes.unwrap_or_default() == 0 {
+        let tracks = if sample.files_found == 0 {
+            Vec::new()
+        } else {
+            vec![
+                ProgressTrack {
+                    kind: ProgressTrackKind::DiscoveredFiles,
+                    done: sample.files_found,
+                    total: None,
+                    total_is_estimate: false,
+                },
+                ProgressTrack {
+                    kind: ProgressTrackKind::DiscoveredBytes,
+                    done: sample.bytes_found,
+                    total: None,
+                    total_is_estimate: false,
+                },
+            ]
+        };
+        return OperationProgressEvent {
+            stage: OperationStage::VerifyingInventory,
+            tracks,
+            usage: TaskUsage::default(),
+        };
+    }
+
     OperationProgressEvent {
         stage: OperationStage::VerifyingInventory,
         tracks: vec![ProgressTrack {
@@ -228,6 +254,8 @@ mod tests {
         let start = Instant::now();
         let mut rates = RateWindow::default();
         let mut sample = ScanSample {
+            files_found: 0,
+            bytes_found: 0,
             bytes_read: 0,
             total_bytes: None,
             total_is_estimate: false,
@@ -236,14 +264,23 @@ mod tests {
             let now = start + Duration::from_millis(millis);
             scan_progress(sample, rates.scan(now, sample).disk)
         };
-        let discovery = event(0, sample);
+        assert!(event(0, sample).tracks.is_empty());
+        sample.files_found = 3;
+        sample.bytes_found = 1_250;
+        let discovery = event(100, sample);
+        assert_eq!(discovery.tracks[0].kind, ProgressTrackKind::DiscoveredFiles);
+        assert_eq!(discovery.tracks[0].done, 3);
         assert_eq!(discovery.tracks[0].percent(), None);
-        assert_eq!(discovery.usage.eta_seconds, None);
+        assert_eq!(discovery.tracks[1].kind, ProgressTrackKind::DiscoveredBytes);
+        assert_eq!(discovery.tracks[1].done, 1_250);
+        assert_eq!(discovery.usage, TaskUsage::default());
 
         sample.total_bytes = Some(1_000);
-        event(0, sample);
+        event(100, sample);
         sample.bytes_read = 250;
-        let scanning = event(1_000, sample);
+        let scanning = event(1_100, sample);
+        assert_eq!(scanning.tracks.len(), 1);
+        assert_eq!(scanning.tracks[0].kind, ProgressTrackKind::LocalCheck);
         assert_eq!(scanning.tracks[0].percent(), Some(25));
         assert_eq!(scanning.usage.disk_bytes_per_sec, 250);
         assert_eq!(scanning.usage.eta_seconds, Some(3));
@@ -252,5 +289,11 @@ mod tests {
         let finished = event(2_000, sample);
         assert_eq!(finished.tracks[0].percent(), Some(100));
         assert_eq!(finished.usage.eta_seconds, None);
+
+        sample.total_bytes = Some(0);
+        sample.bytes_read = 0;
+        let cached = scan_progress(sample, 0);
+        assert_eq!(cached.tracks, discovery.tracks);
+        assert_eq!(cached.usage, TaskUsage::default());
     }
 }
