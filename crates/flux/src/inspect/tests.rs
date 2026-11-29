@@ -5,7 +5,7 @@ use crate::{
 };
 use flux::{Goal, ProtectedNames};
 use relative_path::RelativePath;
-use std::{fs, sync::atomic::Ordering};
+use std::fs;
 
 #[tokio::test]
 async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
@@ -25,27 +25,30 @@ async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
         local: Default::default(),
     };
     fs::write(dir.path().join("old-name"), data).unwrap();
-    let bytes = Arc::new(AtomicU64::new(0));
+    let bytes = Arc::new(ScanProgress::default());
     let cold = prepare(request.clone(), CancellationToken::new(), bytes.clone())
         .await
         .unwrap()
         .expect("sync required");
-    assert_eq!(bytes.swap(0, Ordering::Relaxed), data.len() as u64);
+    assert_eq!(bytes.sample().bytes_read, data.len() as u64);
+    assert_eq!(bytes.sample().total_bytes, Some(data.len() as u64));
     let outcome = cold.materialize(Default::default()).0.await.unwrap();
     assert_eq!(outcome.fetched_bytes, 0);
     assert_eq!(fs::read(dir.path().join("installed")).unwrap(), data);
     fs::write(dir.path().join("extra"), b"unneeded donor").unwrap();
+    let bytes = Arc::new(ScanProgress::default());
     let warm = prepare(request.clone(), CancellationToken::new(), bytes.clone())
         .await
         .unwrap()
         .expect("sync required");
-    assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(bytes.sample().bytes_read, 0);
+    assert_eq!(bytes.sample().total_bytes, Some(0));
     let outcome = warm.materialize(Default::default()).0.await.unwrap();
     assert_eq!((outcome.deleted_entries, outcome.written_bytes), (1, 0));
     assert!(verify(request, CancellationToken::new(), bytes.clone())
         .await
         .unwrap());
-    assert_eq!(bytes.load(Ordering::Relaxed), data.len() as u64);
+    assert_eq!(bytes.sample().bytes_read, data.len() as u64);
 }
 
 const CHECKPOINT_LINE: &str = "CHECKPOINT ";
@@ -80,13 +83,13 @@ fn scan_request(root: &std::path::Path, expected: bool) -> Request {
     }
 }
 
-struct CheckpointSignal(Arc<AtomicU64>);
+struct CheckpointSignal(Arc<ScanProgress>);
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CheckpointSignal {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().name() == super::scanner::CHECKPOINT_EVENT {
             use std::io::Write;
             let mut out = std::io::stdout().lock();
-            writeln!(out, "{CHECKPOINT_LINE}{}", self.0.load(Ordering::Relaxed)).unwrap();
+            writeln!(out, "{CHECKPOINT_LINE}{}", self.0.sample().bytes_read).unwrap();
             out.flush().unwrap();
             // Keep the scanner at the durable boundary until the parent kills this process.
             drop(out);
@@ -105,7 +108,7 @@ async fn killed_scan_reuses_committed_files() {
     };
     use tracing_subscriber::prelude::*;
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
-        let bytes = Arc::new(AtomicU64::new(0));
+        let bytes = Arc::new(ScanProgress::default());
         tracing_subscriber::registry()
             .with(CheckpointSignal(bytes.clone()))
             .init();
@@ -136,7 +139,7 @@ async fn killed_scan_reuses_committed_files() {
         }
     }
     let request = scan_request(&root, true);
-    let bytes = Arc::new(AtomicU64::new(0));
+    let bytes = Arc::new(ScanProgress::default());
     let started = Instant::now();
     assert!(
         prepare(request.clone(), CancellationToken::new(), bytes.clone())
@@ -145,7 +148,8 @@ async fn killed_scan_reuses_committed_files() {
             .is_none()
     );
     let cold_ms = started.elapsed().as_millis();
-    let full = bytes.swap(0, Ordering::Relaxed);
+    let full = bytes.sample().bytes_read;
+    let bytes = Arc::new(ScanProgress::default());
     fs::rename(
         root.join(FLEET_DIRECTORY),
         tmp.path().join("control-inventory"),
@@ -181,7 +185,8 @@ async fn killed_scan_reuses_committed_files() {
         .await
         .unwrap()
         .is_none());
-    let restarted = bytes.load(Ordering::Relaxed);
+    let restarted = bytes.sample().bytes_read;
+    assert_eq!(bytes.sample().total_bytes, Some(restarted));
     assert!(committed > 0 && restarted > 0);
     assert_eq!(committed + restarted, full);
     println!("cold_bytes={full} checkpoint_bytes={committed} restart_bytes={restarted} cold_ms={cold_ms} restart_ms={}",started.elapsed().as_millis());

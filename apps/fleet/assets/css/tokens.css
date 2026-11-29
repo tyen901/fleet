@@ -21,6 +21,8 @@
   --clr-accent-emphasis: oklch(78% 0.14 190);
   --clr-accent-subtle: oklch(24% 0.05 190);
   --clr-accent-subtle-active: oklch(30% 0.05 190);
+  --clr-progress-transfer: oklch(42% 0.064 295);
+  --clr-progress-work: oklch(44% 0.081 177);
 
   --clr-success-subtle: rgba(127, 191, 142, 0.12);
   --clr-success-text: #8fcb9d;
@@ -63,6 +65,7 @@
   --clr-input-fg-quiet: var(--clr-text-muted);
   --clr-input-error-ring: oklch(70% 0.13 25 / 60%);
 
+  --space-divider: 1px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -89,6 +92,7 @@
 
   --control-height: 34px;
   --control-inline-padding: 12px;
+  --task-progress-lane-height: 32px;
 
   --mono:
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',

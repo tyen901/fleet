@@ -4,9 +4,10 @@ use super::{
     OperationProgressEvent, OperationPublisher, OperationStage, ProgressTrack, ProgressTrackKind,
     TaskUsage,
 };
+use fleet_flux::{ScanProgress, ScanSample};
 use flux::{Phase, Progress, ProgressMonitor};
 use rates::{RateWindow, TransferRates};
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::time::{interval, Instant, MissedTickBehavior};
 
 const REFRESH: Duration = Duration::from_millis(100);
@@ -93,47 +94,21 @@ fn materialization_progress(
 
 pub(super) async fn scanning<T>(
     publisher: &OperationPublisher,
-    scan: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicU64>) -> T,
+    scan: impl FnOnce(Arc<ScanProgress>) -> T,
 ) -> T::Output
 where
     T: Future,
 {
-    use std::{
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            Arc,
-        },
-        time::Instant,
-    };
-    let bytes = Arc::new(AtomicU64::new(0));
-    let run = scan(bytes.clone());
+    let progress = Arc::new(ScanProgress::default());
+    let run = scan(progress.clone());
     tokio::pin!(run);
     let mut refresh = interval(REFRESH);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut previous = (Instant::now(), 0);
+    let mut rates = RateWindow::default();
     let mut publish = || {
-        let now = Instant::now();
-        let done = bytes.load(Ordering::Relaxed);
-        let elapsed = now.duration_since(previous.0).as_secs_f64();
-        let rate = if elapsed > 0.0 {
-            ((done - previous.1) as f64 / elapsed).round() as u64
-        } else {
-            0
-        };
-        publisher.progress(OperationProgressEvent {
-            stage: OperationStage::VerifyingInventory,
-            tracks: vec![ProgressTrack {
-                kind: ProgressTrackKind::LocalCheck,
-                done,
-                total: None,
-                total_is_estimate: false,
-            }],
-            usage: TaskUsage {
-                disk_bytes_per_sec: rate,
-                ..Default::default()
-            },
-        });
-        previous = (now, done);
+        let sample = progress.sample();
+        let rate = rates.scan(Instant::now(), sample).disk;
+        publisher.progress(scan_progress(sample, rate));
     };
     loop {
         tokio::select! {
@@ -143,6 +118,27 @@ where
             }
             _ = refresh.tick() => publish(),
         }
+    }
+}
+
+fn scan_progress(sample: ScanSample, bytes_per_second: u64) -> OperationProgressEvent {
+    OperationProgressEvent {
+        stage: OperationStage::VerifyingInventory,
+        tracks: vec![ProgressTrack {
+            kind: ProgressTrackKind::LocalCheck,
+            done: sample.bytes_read,
+            total: sample.total_bytes,
+            total_is_estimate: sample.total_is_estimate,
+        }],
+        usage: TaskUsage {
+            disk_bytes_per_sec: bytes_per_second,
+            eta_seconds: sample.total_bytes.and_then(|total| {
+                let remaining = total.saturating_sub(sample.bytes_read);
+                (remaining > 0 && bytes_per_second > 0)
+                    .then(|| remaining.div_ceil(bytes_per_second))
+            }),
+            ..Default::default()
+        },
     }
 }
 
@@ -225,5 +221,36 @@ mod tests {
         assert_eq!(record(1_200, sample), first);
         assert_eq!(record(6_100, sample).network_bytes_per_sec, 100);
         assert_eq!(record(7_100, sample), TaskUsage::default());
+    }
+
+    #[test]
+    fn scan_counts_read_bytes_and_estimates_the_remaining_work() {
+        let start = Instant::now();
+        let mut rates = RateWindow::default();
+        let mut sample = ScanSample {
+            bytes_read: 0,
+            total_bytes: None,
+            total_is_estimate: false,
+        };
+        let mut event = |millis, sample| {
+            let now = start + Duration::from_millis(millis);
+            scan_progress(sample, rates.scan(now, sample).disk)
+        };
+        let discovery = event(0, sample);
+        assert_eq!(discovery.tracks[0].percent(), None);
+        assert_eq!(discovery.usage.eta_seconds, None);
+
+        sample.total_bytes = Some(1_000);
+        event(0, sample);
+        sample.bytes_read = 250;
+        let scanning = event(1_000, sample);
+        assert_eq!(scanning.tracks[0].percent(), Some(25));
+        assert_eq!(scanning.usage.disk_bytes_per_sec, 250);
+        assert_eq!(scanning.usage.eta_seconds, Some(3));
+
+        sample.bytes_read = 1_000;
+        let finished = event(2_000, sample);
+        assert_eq!(finished.tracks[0].percent(), Some(100));
+        assert_eq!(finished.usage.eta_seconds, None);
     }
 }

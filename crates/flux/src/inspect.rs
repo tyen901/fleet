@@ -1,13 +1,10 @@
+mod progress;
 mod scanner;
 use crate::inventory::Inventory;
 use flux::{LocalFile, Outcome, Request};
+pub use progress::{ScanProgress, ScanSample};
 use relative_path::RelativePath;
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    io,
-    sync::{atomic::AtomicU64, Arc},
-};
+use std::{collections::BTreeMap, future::Future, io, sync::Arc};
 use tokio_util::sync::CancellationToken;
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
@@ -70,7 +67,7 @@ async fn inspect(
     mut request: Request,
     mode: Mode,
     cancel: CancellationToken,
-    bytes: Arc<AtomicU64>,
+    progress: Arc<ScanProgress>,
 ) -> Result<(bool, Option<Prepared>)> {
     tokio::task::spawn_blocking(move || {
         if cancel.is_cancelled() {
@@ -81,7 +78,7 @@ async fn inspect(
             return Ok((false, None));
         };
         let (exact, files) =
-            scanner::observe(&root, &inventory, &request.goal, mode, &cancel, &bytes)?;
+            scanner::observe(&root, &inventory, &request.goal, mode, &cancel, &progress)?;
         if cancel.is_cancelled() {
             return Err(flux::Error::Cancelled.into());
         }
@@ -101,16 +98,16 @@ pub async fn check(request: Request, cancel: CancellationToken) -> Result<bool> 
 pub async fn verify(
     request: Request,
     cancel: CancellationToken,
-    bytes: Arc<AtomicU64>,
+    progress: Arc<ScanProgress>,
 ) -> Result<bool> {
-    Ok(inspect(request, Mode::Verify, cancel, bytes).await?.0)
+    Ok(inspect(request, Mode::Verify, cancel, progress).await?.0)
 }
 pub async fn prepare(
     request: Request,
     cancel: CancellationToken,
-    bytes: Arc<AtomicU64>,
+    progress: Arc<ScanProgress>,
 ) -> Result<Option<Prepared>> {
-    Ok(inspect(request, Mode::Prepare, cancel, bytes).await?.1)
+    Ok(inspect(request, Mode::Prepare, cancel, progress).await?.1)
 }
 
 #[cfg(test)]

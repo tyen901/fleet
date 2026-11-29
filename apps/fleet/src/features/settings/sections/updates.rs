@@ -1,6 +1,6 @@
 use crate::style::{
-    Button, ButtonVariant, FieldRow, FieldRowInline, FieldRowMeta, Notice, NoticeTone, Section,
-    SectionHeader,
+    Button, ButtonVariant, FieldRow, FieldRowInline, FieldRowMeta, Notice, NoticeTone,
+    ProgressLane, Section, SectionHeader, TaskProgress,
 };
 use dioxus::prelude::*;
 use dioxus_i18n::t;
@@ -23,12 +23,10 @@ where
         &status,
         AppUpdateStatus::Checking | AppUpdateStatus::Downloading
     );
-    let check_loading = matches!(&status, AppUpdateStatus::Checking);
-    let apply_loading = matches!(&status, AppUpdateStatus::Downloading);
-    let check_label = if check_loading {
-        t!("checking-for-app-update")
-    } else {
-        t!("check-now")
+    let task = match &status {
+        AppUpdateStatus::Checking => Some(t!("checking-for-app-update")),
+        AppUpdateStatus::Downloading => Some(t!("downloading-app-update")),
+        _ => None,
     };
 
     rsx! {
@@ -42,10 +40,9 @@ where
                             }
                             Button {
                                 variant: ButtonVariant::Secondary,
-                                loading: check_loading,
                                 disabled: controls_locked || !update_checks_enabled,
                                 onclick: move |_| on_check_updates(),
-                                "{check_label}"
+                                {t!("check-now")}
                             }
                             if matches!(
                                 &status,
@@ -53,13 +50,16 @@ where
                             ) {
                                 Button {
                                     variant: ButtonVariant::Primary,
-                                    loading: apply_loading,
                                     disabled: controls_locked,
                                     onclick: move |_| on_apply_update(),
-                                    if apply_loading { {t!("downloading-app-update")} } else { {t!("apply-update")} }
+                                    {t!("apply-update")}
                                 }
                             }
                         }
+            }
+
+            if let Some(label) = task {
+                TaskProgress { label, lanes: vec![ProgressLane::default()] }
             }
 
             match &status {

@@ -1,4 +1,4 @@
-use super::{Files, Mode, Result};
+use super::{Files, Mode, Result, ScanProgress};
 use crate::{input::FLEET_DIRECTORY, inventory::Inventory, profile::read_recipe};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -11,10 +11,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     io::{self, Read},
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -29,18 +26,19 @@ struct Inspection<'a> {
     goal: &'a Goal,
     mode: Mode,
     cancel: &'a CancellationToken,
-    bytes: &'a AtomicU64,
+    progress: &'a ScanProgress,
     cached: redb::ReadOnlyTable<&'static str, &'static [u8]>,
     files: Files,
     changed: Files,
-    extras: Vec<Arc<RelativePath>>,
+    pending: Vec<(Arc<RelativePath>, Stamp)>,
+    extras: Vec<(Arc<RelativePath>, u64)>,
     directories: BTreeSet<Arc<RelativePath>>,
     exact: bool,
 }
 struct Meter<'a> {
     file: &'a mut std::fs::File,
     cancel: &'a CancellationToken,
-    bytes: &'a AtomicU64,
+    progress: &'a ScanProgress,
 }
 impl Read for Meter<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -48,10 +46,25 @@ impl Read for Meter<'_> {
             return Err(io::Error::other("scan cancelled"));
         }
         let n = self.file.read(buf)?;
-        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        self.progress.read(n);
         Ok(n)
     }
 }
+
+fn open_file(dir: &Dir, name: &str) -> io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    Ok(dir.open_with(name, &opts)?.into_std())
+}
+
+fn open_parent(root: &Dir, parent: Option<&RelativePath>) -> io::Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for component in parent.into_iter().flat_map(|path| path.iter()) {
+        dir = dir.open_dir_nofollow(component)?;
+    }
+    Ok(dir)
+}
+
 impl Inspection<'_> {
     fn checkpoint(&mut self) -> Result<()> {
         if self.changed.is_empty() {
@@ -65,53 +78,88 @@ impl Inspection<'_> {
         Ok(())
     }
 
-    fn observe(
+    fn cached_file(&self, path: &RelativePath, stamp: &Stamp) -> Result<Option<LocalFile>> {
+        if self.mode == Mode::Verify {
+            return Ok(None);
+        }
+        Ok(
+            Inventory::lookup(&self.cached, path, stamp)?.map(|recipe| LocalFile {
+                stamp: stamp.clone(),
+                recipe,
+            }),
+        )
+    }
+
+    fn record_expected(&mut self, path: Arc<RelativePath>, file: LocalFile) {
+        self.exact &= self.goal.files().get(&path) == Some(&file.recipe);
+        self.files.insert(path, file);
+    }
+
+    fn read_file(
         &mut self,
         dir: &Dir,
         name: &str,
         path: &Arc<RelativePath>,
-    ) -> Result<Option<LocalFile>> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).follow(FollowSymlinks::No);
-        let mut file = dir.open_with(name, &opts)?.into_std();
-        let stamp = Stamp::from_file(&file)?;
-        let cached = if self.mode == Mode::Verify {
-            None
-        } else {
-            Inventory::lookup(&self.cached, path, &stamp)?
+        mut file: std::fs::File,
+        stamp: Stamp,
+    ) -> Result<LocalFile> {
+        let mut reader = Meter {
+            file: &mut file,
+            cancel: self.cancel,
+            progress: self.progress,
         };
-        let observed = if let Some(recipe) = cached {
-            LocalFile { stamp, recipe }
-        } else {
-            if self.mode == Mode::Check {
-                self.exact = false;
-                return Ok(None);
+        let recipe = read_recipe(path, stamp.length(), &mut reader);
+        if self.cancel.is_cancelled() {
+            return Err(flux::Error::Cancelled.into());
+        }
+        let recipe = recipe?;
+        if recipe.length() != stamp.length()
+            || Stamp::from_file(&file)? != stamp
+            || Stamp::from_file(&open_file(dir, name)?)? != stamp
+        {
+            return Err(flux::Error::Conflict(format!("changed during scan: {path}")).into());
+        }
+        let observed = LocalFile { stamp, recipe };
+        self.pending_bytes = self.pending_bytes.saturating_add(observed.stamp.length());
+        self.changed.insert(path.clone(), observed.clone());
+        if self.pending_bytes >= CHECKPOINT_BYTES || self.changed.len() >= CHECKPOINT_FILES {
+            self.checkpoint()?;
+        }
+        Ok(observed)
+    }
+
+    fn scan_pending(&mut self, root: &Dir) -> Result<()> {
+        if self.mode == Mode::Check {
+            return Ok(());
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        let total = pending
+            .iter()
+            .fold(0u64, |sum, (_, stamp)| sum.saturating_add(stamp.length()));
+        let total = self
+            .extras
+            .iter()
+            .fold(total, |sum, (_, length)| sum.saturating_add(*length));
+        self.progress.plan(total, !self.extras.is_empty());
+        pending.sort_by(|(left, _), (right, _)| left.parent().cmp(&right.parent()));
+        for group in pending.chunk_by(|(left, _), (right, _)| left.parent() == right.parent()) {
+            let dir = open_parent(root, group[0].0.parent())?;
+            for (path, expected) in group {
+                if self.cancel.is_cancelled() {
+                    return Err(flux::Error::Cancelled.into());
+                }
+                let name = path.file_name().expect("enumerated file name");
+                let file = open_file(&dir, name)?;
+                if Stamp::from_file(&file)? != *expected {
+                    return Err(
+                        flux::Error::Conflict(format!("changed during scan: {path}")).into(),
+                    );
+                }
+                let file = self.read_file(&dir, name, path, file, expected.clone())?;
+                self.record_expected(path.clone(), file);
             }
-            let mut reader = Meter {
-                file: &mut file,
-                cancel: self.cancel,
-                bytes: self.bytes,
-            };
-            let recipe = read_recipe(path, stamp.length(), &mut reader);
-            if self.cancel.is_cancelled() {
-                return Err(flux::Error::Cancelled.into());
-            }
-            let recipe = recipe?;
-            if recipe.length() != stamp.length()
-                || Stamp::from_file(&file)? != stamp
-                || Stamp::from_file(&dir.open_with(name, &opts)?.into_std())? != stamp
-            {
-                return Err(flux::Error::Conflict(format!("changed during scan: {path}")).into());
-            }
-            let observed = LocalFile { stamp, recipe };
-            self.pending_bytes = self.pending_bytes.saturating_add(observed.stamp.length());
-            self.changed.insert(path.clone(), observed.clone());
-            if self.pending_bytes >= CHECKPOINT_BYTES || self.changed.len() >= CHECKPOINT_FILES {
-                self.checkpoint()?;
-            }
-            observed
-        };
-        Ok(Some(observed))
+        }
+        Ok(())
     }
 
     fn find_extra_donors(&mut self, root: &Dir) -> Result<()> {
@@ -131,26 +179,51 @@ impl Inspection<'_> {
                 missing.remove(key);
             }
         }
-        for path in std::mem::take(&mut self.extras) {
+        if missing.is_empty() {
+            self.progress.plan(self.progress.sample().bytes_read, false);
+            return Ok(());
+        }
+        // The donor search can stop early once every remaining part is available.
+        let mut total = self
+            .extras
+            .iter()
+            .fold(self.progress.sample().bytes_read, |sum, (_, length)| {
+                sum.saturating_add(*length)
+            });
+        self.progress.plan(total, true);
+        for (path, planned_length) in std::mem::take(&mut self.extras) {
             if missing.is_empty() {
                 break;
             }
             if self.cancel.is_cancelled() {
                 return Err(flux::Error::Cancelled.into());
             }
-            let mut dir = root.try_clone()?;
-            for parent in path.parent().into_iter().flat_map(|p| p.iter()) {
-                dir = dir.open_dir_nofollow(parent)?;
-            }
-            if let Some(file) =
-                self.observe(&dir, path.file_name().expect("enumerated file name"), &path)?
-            {
-                for key in file.recipe.keys() {
-                    missing.remove(key);
+            let dir = open_parent(root, path.parent())?;
+            let name = path.file_name().expect("enumerated file name");
+            let file = open_file(&dir, name)?;
+            let stamp = Stamp::from_file(&file)?;
+            let observed = match self.cached_file(&path, &stamp)? {
+                Some(cached) => {
+                    total = total.saturating_sub(planned_length);
+                    self.progress.plan(total, true);
+                    cached
                 }
-                self.files.insert(path, file);
+                None => {
+                    if stamp.length() != planned_length {
+                        total = total
+                            .saturating_sub(planned_length)
+                            .saturating_add(stamp.length());
+                        self.progress.plan(total, true);
+                    }
+                    self.read_file(&dir, name, &path, file, stamp)?
+                }
+            };
+            for key in observed.recipe.keys() {
+                missing.remove(key);
             }
+            self.files.insert(path, observed);
         }
+        self.progress.plan(self.progress.sample().bytes_read, false);
         Ok(())
     }
     fn walk(&mut self, dir: &Dir, prefix: &RelativePath) -> Result<bool> {
@@ -201,13 +274,17 @@ impl Inspection<'_> {
                 if !self.goal.files().contains_key(&path) {
                     self.exact = false;
                     if self.mode == Mode::Prepare {
-                        self.extras.push(path);
+                        self.extras.push((path, meta.len()));
                     }
                     continue;
                 }
-                if let Some(file) = self.observe(dir, name, &path)? {
-                    self.exact &= self.goal.files().get(&path) == Some(&file.recipe);
-                    self.files.insert(path, file);
+                let stamp = Stamp::from_file(&open_file(dir, name)?)?;
+                if let Some(file) = self.cached_file(&path, &stamp)? {
+                    self.record_expected(path, file);
+                } else if self.mode == Mode::Check {
+                    self.exact = false;
+                } else {
+                    self.pending.push((path, stamp));
                 }
             } else {
                 return Err(
@@ -245,7 +322,7 @@ pub(super) fn observe(
     goal: &Goal,
     mode: Mode,
     cancel: &CancellationToken,
-    bytes: &AtomicU64,
+    progress: &ScanProgress,
 ) -> Result<(bool, Files)> {
     let mut scan = Inspection {
         pending_bytes: 0,
@@ -253,16 +330,18 @@ pub(super) fn observe(
         goal,
         mode,
         cancel,
-        bytes,
+        progress,
         cached: inventory.reader()?,
         files: Files::new(),
         changed: Files::new(),
+        pending: Vec::new(),
         extras: Vec::new(),
         directories: Default::default(),
         exact: true,
     };
     let scanned = scan
         .walk(root, RelativePath::new(""))
+        .and_then(|_| scan.scan_pending(root))
         .and_then(|_| scan.find_extra_donors(root));
     scan.checkpoint()?;
     scanned?;

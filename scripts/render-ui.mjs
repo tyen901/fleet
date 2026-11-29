@@ -399,7 +399,7 @@ async function runFlow(client, repo) {
     throw new Error('Profile title should leave the profile cards open');
   }
   await checkForUpdates(firstProfile, '02k-profiles-check-menu.png');
-  await client.waitFor(`!document.querySelector('.profile-operation')`, 'finished first update check');
+  await client.waitFor(`!document.querySelector('.task-progress')`, 'finished first update check');
   if (!(await client.evaluate(noSyncOnCard(firstProfile)))) {
     throw new Error('An unavailable source should not show Sync on the card');
   }
@@ -408,7 +408,7 @@ async function runFlow(client, repo) {
     const notice = document.querySelector('.profile-row:first-child .note--bad');
     return notice?.querySelector('[role="alert"]')?.textContent.includes('sync source')
       && getComputedStyle(notice).borderTopWidth === '0px'
-      && !document.querySelector('.profile-operation');
+      && !document.querySelector('.task-progress');
   })()`, 'inline sync error', 20_000);
   await client.capture('02-profiles-error.png');
   await openActions();
@@ -810,7 +810,7 @@ async function runFlow(client, repo) {
   await client.clickText('Save');
   await client.waitFor(`document.querySelector('.profiles-page')`, 'profile card after removing all additional mods');
   await validateFromMenu(firstProfile);
-  await client.waitFor(`!document.querySelector('.profile-operation')`, 'verification finished');
+  await client.waitFor(`!document.querySelector('.task-progress')`, 'verification finished');
   await client.capture('10-verification-result.png');
 
   const finishOperation = async (expression) => {
@@ -825,11 +825,11 @@ async function runFlow(client, repo) {
 
   const waitForProgressFrame = async (profile) => {
     await client.waitFor(`(() => {
-      const operation = document.querySelector(${JSON.stringify(profile + ' .profile-operation')});
+      const operation = document.querySelector(${JSON.stringify(profile + ' .task-progress')});
       if (!operation) return false;
       const clip = operation.closest('.operation-reveal__inner').getBoundingClientRect();
       if (clip.height + 1 < operation.getBoundingClientRect().height) return false;
-      const fill = operation.querySelector('.progress-bar-indeterminate .progress-bar-fill');
+      const fill = operation.querySelector('.task-progress__indeterminate');
       if (!fill) return true;
       const fillRect = fill.getBoundingClientRect();
       const trackRect = fill.parentElement.getBoundingClientRect();
@@ -840,8 +840,11 @@ async function runFlow(client, repo) {
   await checkForUpdates(secondProfile);
   await client.waitFor(`(() => {
     const row = document.querySelector('.profile-row:nth-child(2)');
-    const fill = row.querySelector('.profile-operation .progress-bar-indeterminate[aria-label="Checking for updates"] .progress-bar-fill');
-    return fill && getComputedStyle(fill).animationName === 'progress-bar-indeterminate'
+    const fill = row.querySelector('.task-progress .task-progress__bar[aria-label="Checking for updates"] .task-progress__indeterminate');
+    const lanes = row.querySelectorAll('.task-progress__lane');
+    const laneHeight = Number.parseFloat(getComputedStyle(row).getPropertyValue('--task-progress-lane-height'));
+    return fill && getComputedStyle(fill).animationName === 'task-progress-indeterminate'
+      && lanes.length === 1 && lanes[0].getBoundingClientRect().height === laneHeight
       && !row.querySelector('.btn__spinner, .profile-row__buttons');
   })()`, 'indeterminate profile check');
   await waitForProgressFrame(secondProfile);
@@ -854,17 +857,17 @@ async function runFlow(client, repo) {
   await validateFromMenu(secondProfile);
   await client.waitFor(`(() => {
     const row = document.querySelector('.profile-row:nth-child(2)');
-    return row.querySelector('.profile-operation') && !row.querySelector('.profile-row__buttons');
+    return row.querySelector('.task-progress') && !row.querySelector('.profile-row__buttons');
   })()`, 'sync in progress with game actions hidden');
   await waitForProgressFrame(secondProfile);
   await client.capture('02e-profiles-syncing.png');
-  await finishOperation(`!document.querySelector('.profile-operation')`);
+  await finishOperation(`!document.querySelector('.task-progress')`);
 
   await validateFromMenu(secondProfile);
-  await client.waitFor(`document.querySelector('.profile-row:nth-child(2) .profile-operation')`, 'verification in progress');
+  await client.waitFor(`document.querySelector('.profile-row:nth-child(2) .task-progress')`, 'verification in progress');
   await waitForProgressFrame(secondProfile);
   await client.capture('10a-verification-progress.png');
-  await finishOperation(`!document.querySelector('.profile-operation')`);
+  await finishOperation(`!document.querySelector('.task-progress')`);
 
   await openActions();
   await client.clickText('Delete profile', '.profile-actions:popover-open');
@@ -876,42 +879,57 @@ async function runFlow(client, repo) {
   repo.serveManifest([]);
   await validateFromMenu(secondProfile);
   const downloadValue = (downloaded, percent) => `(() => {
-    const row = document.querySelector('.profile-row:nth-child(2) .operation-work');
+    const bar = document.querySelector('.profile-row:nth-child(2) progress[aria-label="Download"]');
+    const lane = bar?.closest('.task-progress__lane');
     const text = ${JSON.stringify(`${downloaded} / ${fixtureSizeMiB.toFixed(1)} MiB`)};
-    const bar = row?.querySelector('progress');
     return bar?.value === ${percent}
-      && (${withoutIsolation.toString()})(row.querySelector('.operation-work__value')?.textContent ?? '') === text
+      && (${withoutIsolation.toString()})(lane.querySelector('.task-progress__amount')?.textContent ?? '') === text
       && (${withoutIsolation.toString()})(bar.getAttribute('aria-valuetext') ?? '') === text;
   })()`;
-  await client.waitFor(downloadValue('0 B', 0), 'total download size before transfer');
+  await client.waitFor(downloadValue('0.0', 0), 'total download size before transfer');
   repo.startDownload();
-  await client.waitFor(downloadValue(`${(fixtureSizeMiB / 2).toFixed(1)} MiB`, 50), 'partial download progress');
-  const syncMetricsVisible = await client.evaluate(`(() => {
-    const tracks = [...document.querySelectorAll('.profile-row:nth-child(2) .operation-work')];
-    return tracks[0].querySelector('.operation-work__value')?.textContent.includes('B')
-      && tracks[1].querySelector('.operation-work__value')?.textContent.includes('%')
-      && tracks.every((track, index) => {
-        const row = track.querySelector('.operation-work__bar');
-        const bar = row.querySelector('.progress-bar').getBoundingClientRect();
-        const metric = row.querySelector('.operation-usage');
-        const speed = metric?.querySelector('.operation-usage__value');
-        const icon = metric?.querySelector('.operation-usage__icon');
-        if (!speed?.textContent.includes('/s') || !icon) return false;
-        const speedRect = speed.getBoundingClientRect();
-        const iconRect = icon.getBoundingClientRect();
-        const center = (bar.top + bar.bottom) / 2;
-        return metric.getAttribute('aria-label') === (index === 0 ? 'Network speed' : 'Disk usage')
-          && bar.right <= speedRect.left && speedRect.right <= iconRect.left
-          && Math.abs(center - (speedRect.top + speedRect.bottom) / 2) < 1
-          && Math.abs(center - (iconRect.top + iconRect.bottom) / 2) < 1;
+  await client.waitFor(downloadValue((fixtureSizeMiB / 2).toFixed(1), 50), 'partial download progress');
+  await client.waitFor(`(() => {
+    const row = document.querySelector('.profile-row:nth-child(2) .task-progress');
+    const meter = row?.querySelector('.task-progress__meter');
+    const lanes = [...(meter?.querySelectorAll('.task-progress__lane') ?? [])];
+    const patch = lanes[1]?.querySelector('progress');
+    const percent = row?.querySelectorAll('.task-progress__percent');
+    const eta = row?.querySelector('.task-progress__heading .task-progress__eta');
+    if (lanes.length !== 2 || !patch || percent?.length !== 1 || !eta?.textContent.includes('left')) return false;
+    const bounds = node => node.getBoundingClientRect();
+    const center = node => (bounds(node).left + bounds(node).right) / 2;
+    const styles = getComputedStyle(row);
+    const labelSize = styles.getPropertyValue('--text-label').trim();
+    const laneHeight = Number.parseFloat(styles.getPropertyValue('--task-progress-lane-height'));
+    const heading = getComputedStyle(eta.parentElement);
+    const headerText = [row.querySelector('.task-progress__task'), percent[0], eta];
+    return percent[0].textContent.trim() === patch.value + '%'
+      && Math.abs(center(percent[0]) - center(meter)) < 1
+      && headerText.every(node => {
+        const text = getComputedStyle(node);
+        return text.fontSize === labelSize && text.fontFamily === heading.fontFamily && text.fontWeight === heading.fontWeight;
+      })
+      && bounds(eta).bottom <= bounds(meter).top && Math.abs(bounds(eta).right - bounds(meter).right) < 1
+      && lanes.every((lane, index) => {
+        const bar = lane.querySelector('progress');
+        const label = lane.querySelector('.task-progress__label');
+        const amount = lane.querySelector('.task-progress__amount');
+        const speed = lane.querySelector('.task-progress__rate');
+        return bar?.getAttribute('aria-label') === (index === 0 ? 'Download' : 'Patch')
+          && bounds(lane).height === laneHeight && bounds(bar).height === laneHeight
+          && [label, amount, speed].every(node => node && getComputedStyle(node).fontSize === labelSize)
+          && !lane.textContent.includes('%')
+          && amount?.textContent.includes('/')
+          && Math.abs(center(amount) - center(lane)) < 1
+          && speed?.textContent.includes('/s') && bounds(speed).left >= bounds(amount).right;
       });
-  })()`);
-  if (!syncMetricsVisible) throw new Error('Download and patch progress must show values and speeds');
+  })()`, 'combined meter with centered totals, Patch percentage, and top-right ETA');
   await waitForProgressFrame(secondProfile);
   await delay(180); // Let the 160 ms determinate fill transition reach the captured value.
   await client.capture('02j-profiles-download-patch.png');
   repo.releaseDownload();
-  await client.waitFor(`!document.querySelector('.profile-operation')`, 'fixture download complete', 20_000);
+  await client.waitFor(`!document.querySelector('.task-progress')`, 'fixture download complete', 20_000);
   await client.waitFor(`(() => {
     const [launch, join] = document.querySelectorAll('.profile-row:nth-child(2) .profile-row__buttons button');
     return launch?.textContent.trim() === 'Launch' && !launch.disabled
@@ -951,7 +969,7 @@ async function runFlow(client, repo) {
   await client.clickText('Update', secondProfile);
   await client.waitFor(`(() => {
     const buttons = [...document.querySelectorAll('.profile-row:nth-child(2) .profile-row__buttons button')];
-    return !document.querySelector('.profile-operation')
+    return !document.querySelector('.task-progress')
       && buttons.map(button => button.textContent.trim()).join(',') === 'Launch,Join'
       && buttons.every(button => !button.disabled);
   })()`, 'ready profile with a server', 20_000);

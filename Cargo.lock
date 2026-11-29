@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "fleet"
-version = "4.1.0-alpha.5"
+version = "4.2.0-beta.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-cli"
-version = "4.1.0-alpha.5"
+version = "4.2.0-beta.1"
 dependencies = [
  "anyhow",
  "clap",
