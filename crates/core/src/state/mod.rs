@@ -214,9 +214,18 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
     .into_iter()
     .flatten()
     .max_by_key(|report| report.checked_at_unix_ms);
-    let local_health = latest_local
-        .map(|report| report.health.clone())
-        .unwrap_or(LocalFileHealth::Unknown);
+    let local_health = if runtime
+        .last_operation
+        .as_ref()
+        .and_then(|outcome| outcome.error.as_ref())
+        .is_some_and(|error| error.code == crate::operations::INVENTORY_CORRUPT)
+    {
+        LocalFileHealth::InventoryCorrupt
+    } else {
+        latest_local
+            .map(|report| report.health.clone())
+            .unwrap_or(LocalFileHealth::Unknown)
+    };
     let repo_freshness = runtime
         .repo_check
         .as_ref()
@@ -309,10 +318,12 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
     } else {
         match local_health {
             LocalFileHealth::Clean => ProfileStatusHeadline::ReadyToPlay,
-            LocalFileHealth::Missing | LocalFileHealth::Dirty => ProfileStatusHeadline::NeedsSync,
             LocalFileHealth::MissingDestination => ProfileStatusHeadline::MissingDestination,
-            LocalFileHealth::ExpectedStateUnavailable => ProfileStatusHeadline::NeedsSync,
-            LocalFileHealth::InventoryUnavailable => ProfileStatusHeadline::NeedsSync,
+            LocalFileHealth::Missing
+            | LocalFileHealth::Dirty
+            | LocalFileHealth::ExpectedStateUnavailable
+            | LocalFileHealth::InventoryUnavailable
+            | LocalFileHealth::InventoryCorrupt => ProfileStatusHeadline::NeedsSync,
             LocalFileHealth::InvalidProfile => ProfileStatusHeadline::ActionRequired,
             LocalFileHealth::Unknown => match repo_freshness {
                 Some(RepoCheckFreshness::UpToDate) => ProfileStatusHeadline::StatusUnknown,
@@ -331,14 +342,12 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         ProfilePrimaryAction::Update
     } else if matches!(
         local_health,
-        LocalFileHealth::Dirty | LocalFileHealth::Missing
-    ) || (matches!(
-        local_health,
-        LocalFileHealth::MissingDestination | LocalFileHealth::InventoryUnavailable
-    ) && runtime
-        .repo_check
-        .as_ref()
-        .is_some_and(|report| report.local_revision.is_some()))
+        LocalFileHealth::Dirty | LocalFileHealth::Missing | LocalFileHealth::InventoryCorrupt
+    ) || (local_health == LocalFileHealth::MissingDestination
+        && runtime
+            .repo_check
+            .as_ref()
+            .is_some_and(|report| report.local_revision.is_some()))
     {
         ProfilePrimaryAction::Repair
     } else if matches!(
@@ -486,6 +495,59 @@ mod tests {
             derive_profile_status(runtime).primary_action,
             ProfilePrimaryAction::Repair
         );
+    }
+
+    #[test]
+    fn damaged_inventory_after_validate_offers_explicit_repair() {
+        let mut runtime = super::ProfileRuntimeState::new("profile".to_owned(), 0);
+        runtime.last_operation = Some(OperationOutcomeState {
+            session_id: 1,
+            operation: OperationKind::Validate,
+            status: OperationTerminalStatus::Failed,
+            updated_at_unix_ms: 1,
+            error: Some(crate::ApiError::new(
+                crate::operations::INVENTORY_CORRUPT,
+                "damaged inventory",
+            )),
+        });
+        let status = derive_profile_status(&runtime);
+        assert_eq!(status.headline, ProfileStatusHeadline::ValidationFailed);
+        assert_eq!(status.local_health, LocalFileHealth::InventoryCorrupt);
+        assert_eq!(status.primary_action, ProfilePrimaryAction::Repair);
+        assert!(!status.can_launch);
+    }
+
+    #[test]
+    fn installed_profile_distinguishes_absent_inventory_from_damage() {
+        let mut runtime = super::ProfileRuntimeState::new("profile".to_owned(), 0);
+        runtime.repo_check = Some(RepoCheckReport {
+            profile_id: "profile".to_owned(),
+            local_revision: Some("installed".to_owned()),
+            remote_revision: Some("installed".to_owned()),
+            freshness: RepoCheckFreshness::UpToDate,
+            checked_at_unix_ms: 1,
+        });
+        for (health, expected) in [
+            (
+                LocalFileHealth::InventoryUnavailable,
+                ProfilePrimaryAction::Sync,
+            ),
+            (
+                LocalFileHealth::InventoryCorrupt,
+                ProfilePrimaryAction::Repair,
+            ),
+        ] {
+            runtime.check = Some(LocalFileReport {
+                profile_id: "profile".to_owned(),
+                verification: fleet_domain::VerificationKind::Fast,
+                health,
+                checked_at_unix_ms: 1,
+            });
+            let status = derive_profile_status(&runtime);
+            assert_eq!(status.primary_action, expected);
+            assert!(status.actions.sync_enabled);
+            assert!(!status.can_launch);
+        }
     }
 
     #[test]

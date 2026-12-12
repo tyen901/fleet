@@ -1,6 +1,7 @@
 use crate::operations::{progress, OperationPublisher};
 use fleet_domain::health::{LocalFileReport, VerificationKind};
 use fleet_domain::{validated_repo_url, LocalFileHealth, Profile};
+use fleet_flux::InspectionError;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -68,16 +69,22 @@ pub(crate) async fn inspect(
         }
         Inspection::Check => fleet_flux::check(request, cancel).await,
     };
-    let matches = match result {
-        Ok(clean) => clean,
-        Err(fleet_flux::InspectionError::Operation(flux::Error::Cancelled)) => {
+    let health = match result {
+        Ok(true) => LocalFileHealth::Clean,
+        Ok(false) => LocalFileHealth::Dirty,
+        Err(InspectionError::Operation(flux::Error::Cancelled)) => {
             return Err(crate::ApiError::new("canceled", "Canceled"))
         }
-        Err(fleet_flux::InspectionError::Inventory(_)) if matches!(mode, Inspection::Check) => {
-            return Ok(report(
-                profile,
-                verification_kind,
-                LocalFileHealth::InventoryUnavailable,
+        Err(InspectionError::InventoryMissing) => LocalFileHealth::InventoryUnavailable,
+        Err(InspectionError::InventoryCorrupt(_)) if matches!(mode, Inspection::Check) => {
+            LocalFileHealth::InventoryCorrupt
+        }
+        Err(error @ InspectionError::InventoryCorrupt(_)) => return Err(corrupt_inventory(error)),
+        Err(error @ InspectionError::Inventory(_)) => {
+            return Err(crate::ApiError::reported(
+                "local_check",
+                "Could not open the local inventory. Check whether another operation is using it.",
+                error,
             ))
         }
         Err(error) => {
@@ -88,15 +95,15 @@ pub(crate) async fn inspect(
             ))
         }
     };
-    Ok(report(
-        profile,
-        verification_kind,
-        if matches {
-            LocalFileHealth::Clean
-        } else {
-            LocalFileHealth::Dirty
-        },
-    ))
+    Ok(report(profile, verification_kind, health))
+}
+
+pub(crate) fn corrupt_inventory(error: InspectionError) -> crate::ApiError {
+    crate::ApiError::reported(
+        super::INVENTORY_CORRUPT,
+        "The local inventory is damaged. Run Repair or the sync command to rebuild it from local files.",
+        error,
+    )
 }
 
 pub(crate) fn report(

@@ -167,11 +167,15 @@ impl OperationRuntime {
                         .map(OperationOutput::Validate)
                 }
                 #[cfg(feature = "flux")]
-                OperationKind::Sync => {
-                    sync::sync(&profile, &state_root, publisher.clone(), cancel.clone())
-                        .await
-                        .map(OperationOutput::Sync)
-                }
+                OperationKind::Sync => sync::sync(
+                    &profile,
+                    &state_root,
+                    publisher.clone(),
+                    cancel.clone(),
+                    fleet_flux::InventoryPolicy::RebuildCorrupt,
+                )
+                .await
+                .map(OperationOutput::Sync),
                 #[cfg(not(feature = "flux"))]
                 _ => Err(crate::operations::backend_unavailable()),
             };
@@ -221,9 +225,15 @@ impl OperationRuntime {
                 };
                 #[cfg(feature = "flux")]
                 {
-                    out = sync::sync(&profile, &state_root, publisher, cancel.clone())
-                        .await
-                        .map(OperationOutput::Sync);
+                    out = sync::sync(
+                        &profile,
+                        &state_root,
+                        publisher,
+                        cancel.clone(),
+                        fleet_flux::InventoryPolicy::Preserve,
+                    )
+                    .await
+                    .map(OperationOutput::Sync);
                 }
                 #[cfg(not(feature = "flux"))]
                 {

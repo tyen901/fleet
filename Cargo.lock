@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "fleet"
-version = "4.2.0-beta.2"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-cli"
-version = "4.2.0-beta.2"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1975,7 +1975,7 @@ dependencies = [
 [[package]]
 name = "flux"
 version = "0.1.0"
-source = "git+https://github.com/tyen901/flux.git?rev=21c10d6ac8b55cc553d109350c127ac9f3585997#21c10d6ac8b55cc553d109350c127ac9f3585997"
+source = "git+https://github.com/tyen901/flux.git?rev=3cd25d444c21dfcf964a339fae86b8efb198edcf#3cd25d444c21dfcf964a339fae86b8efb198edcf"
 dependencies = [
  "blake3",
  "cap-fs-ext",

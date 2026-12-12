@@ -1,21 +1,92 @@
-use crate::inspect::InspectionError;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, OpenOptions};
+use crate::inspect::{InspectionError, Mode};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, File, OpenOptions};
 use flux::{Key, LocalFile, Recipe, Stamp};
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{
+    backends::FileBackend, Database, DatabaseError, ReadableDatabase, StorageBackend, StorageError,
+    TableDefinition,
+};
 use relative_path::RelativePath;
 use std::{collections::BTreeMap, io, sync::Arc};
+
+#[cfg(test)]
+mod tests;
 
 const DATABASE_FILE: &str = "swifty-inventory-v1.redb";
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("recipes");
 type Result<T> = std::result::Result<T, InspectionError>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InventoryPolicy {
+    Preserve,
+    RebuildCorrupt,
+}
+
 fn failure(error: impl std::fmt::Display) -> InspectionError {
     InspectionError::Inventory(error.to_string())
 }
 
+fn corrupt(error: impl std::fmt::Display) -> InspectionError {
+    InspectionError::InventoryCorrupt(error.to_string())
+}
+
+// redb 4 reports a bad signature as synthetic InvalidData and a newer format
+// as Corrupted. Never discard an unsupported version or a device I/O error.
+fn open_error(error: DatabaseError) -> InspectionError {
+    let damaged = match &error {
+        DatabaseError::Storage(StorageError::Corrupted(reason)) => {
+            !reason.contains("file format version")
+        }
+        DatabaseError::Storage(StorageError::Io(e)) => {
+            e.kind() == io::ErrorKind::InvalidData && e.raw_os_error().is_none()
+        }
+        _ => false,
+    };
+    if damaged {
+        corrupt(error)
+    } else {
+        failure(error)
+    }
+}
+
+fn open_database(file: File, created: bool, mode: Mode) -> Result<Database> {
+    let original = file.metadata()?;
+    if !original.is_file() || original.nlink() != 1 {
+        return Err(failure("invalid or shared inventory file"));
+    }
+    let backend = FileBackend::new(file.try_clone()?.into_std()).map_err(failure)?;
+    let repair = mode == Mode::Prepare(InventoryPolicy::RebuildCorrupt);
+    if !created && !repair && backend.len()? == 0 {
+        return Err(corrupt("empty inventory"));
+    }
+    match Database::builder()
+        .create_with_backend(backend)
+        .map_err(open_error)
+    {
+        Err(InspectionError::InventoryCorrupt(_)) if repair => {
+            // Reacquire redb's exclusive lock on the same open file. Never reopen
+            // by name or truncate a replacement installed by another process.
+            let backend = FileBackend::new(file.try_clone()?.into_std()).map_err(failure)?;
+            let current = file.metadata()?;
+            if current.nlink() != 1
+                || current.len() != original.len()
+                || current.modified()? != original.modified()?
+            {
+                return Err(failure("inventory changed during repair"));
+            }
+            backend.set_len(0)?;
+            Database::builder()
+                .create_with_backend(backend)
+                .map_err(failure)
+        }
+        result => result,
+    }
+}
+
 pub(super) struct Inventory(Database);
 impl Inventory {
-    pub fn open(root: &Dir, create: bool) -> Result<Option<Self>> {
+    pub fn open(root: &Dir, mode: Mode) -> Result<Self> {
+        let create = mode != Mode::Check;
         let name = super::input::FLEET_DIRECTORY;
         if create {
             match root.create_dir(name) {
@@ -24,27 +95,27 @@ impl Inventory {
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(create)
-            .follow(FollowSymlinks::No);
-        let file = match root
-            .open_dir_nofollow(name)
-            .and_then(|area| area.open_with(DATABASE_FILE, &options))
-        {
-            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        let area = match root.open_dir_nofollow(name) {
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => {
+                return Err(InspectionError::InventoryMissing)
+            }
             other => other?,
-        }
-        .into_std();
-        if !file.metadata()?.is_file() {
-            return Err(failure("invalid inventory file"));
-        }
-        let backend = redb::backends::FileBackend::new(file).map_err(failure)?;
-        let db = Database::builder()
-            .create_with_backend(backend)
-            .map_err(failure)?;
+        };
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).follow(FollowSymlinks::No);
+        let (file, created) = match area.open_with(DATABASE_FILE, &options) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Err(InspectionError::InventoryMissing);
+                }
+                (
+                    area.open_with(DATABASE_FILE, options.create_new(true))?,
+                    true,
+                )
+            }
+            other => (other?, false),
+        };
+        let db = open_database(file, created, mode)?;
         if !db
             .begin_read()
             .map_err(failure)?
@@ -52,11 +123,14 @@ impl Inventory {
             .map_err(failure)?
             .any(|t| redb::TableHandle::name(&t) == redb::TableHandle::name(&FILES))
         {
+            if !create {
+                return Err(InspectionError::InventoryMissing);
+            }
             let tx = db.begin_write().map_err(failure)?;
             tx.open_table(FILES).map_err(failure)?;
             tx.commit().map_err(failure)?;
         }
-        Ok(Some(Self(db)))
+        Ok(Self(db))
     }
     pub fn reader(&self) -> Result<redb::ReadOnlyTable<&'static str, &'static [u8]>> {
         self.0
@@ -75,16 +149,16 @@ impl Inventory {
         };
         let ((stamp, keys), consumed): ((Stamp, Vec<Key>), usize) =
             bincode::serde::decode_from_slice(row.value(), bincode::config::standard())
-                .map_err(failure)?;
+                .map_err(corrupt)?;
         if consumed != row.value().len() {
-            return Err(failure("trailing inventory bytes"));
+            return Err(corrupt("trailing inventory bytes"));
         }
         if &stamp != live {
             return Ok(None);
         }
-        let recipe = Recipe::new(keys).map_err(failure)?;
+        let recipe = Recipe::new(keys).map_err(corrupt)?;
         if recipe.length() != stamp.length() {
-            return Err(failure("inventory recipe length mismatch"));
+            return Err(corrupt("inventory recipe length mismatch"));
         }
         Ok(Some(recipe))
     }

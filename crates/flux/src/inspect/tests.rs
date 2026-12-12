@@ -26,10 +26,15 @@ async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
     };
     fs::write(dir.path().join("old-name"), data).unwrap();
     let bytes = Arc::new(ScanProgress::default());
-    let cold = prepare(request.clone(), CancellationToken::new(), bytes.clone())
-        .await
-        .unwrap()
-        .expect("sync required");
+    let cold = prepare(
+        request.clone(),
+        CancellationToken::new(),
+        bytes.clone(),
+        InventoryPolicy::Preserve,
+    )
+    .await
+    .unwrap()
+    .expect("sync required");
     assert_eq!(bytes.sample().bytes_read, data.len() as u64);
     assert_eq!(bytes.sample().total_bytes, Some(data.len() as u64));
     assert_eq!(bytes.sample().files_found, 1);
@@ -39,10 +44,15 @@ async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
     assert_eq!(fs::read(dir.path().join("installed")).unwrap(), data);
     fs::write(dir.path().join("extra"), b"unneeded donor").unwrap();
     let bytes = Arc::new(ScanProgress::default());
-    let warm = prepare(request.clone(), CancellationToken::new(), bytes.clone())
-        .await
-        .unwrap()
-        .expect("sync required");
+    let warm = prepare(
+        request.clone(),
+        CancellationToken::new(),
+        bytes.clone(),
+        InventoryPolicy::Preserve,
+    )
+    .await
+    .unwrap()
+    .expect("sync required");
     assert_eq!(bytes.sample().bytes_read, 0);
     assert_eq!(bytes.sample().total_bytes, Some(0));
     assert_eq!(bytes.sample().files_found, 2);
@@ -123,6 +133,7 @@ async fn killed_scan_reuses_committed_files() {
             scan_request(std::path::Path::new(&root), false),
             CancellationToken::new(),
             bytes,
+            InventoryPolicy::Preserve,
         )
         .await
         .unwrap();
@@ -148,12 +159,15 @@ async fn killed_scan_reuses_committed_files() {
     let request = scan_request(&root, true);
     let bytes = Arc::new(ScanProgress::default());
     let started = Instant::now();
-    assert!(
-        prepare(request.clone(), CancellationToken::new(), bytes.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(prepare(
+        request.clone(),
+        CancellationToken::new(),
+        bytes.clone(),
+        InventoryPolicy::Preserve
+    )
+    .await
+    .unwrap()
+    .is_none());
     let cold_ms = started.elapsed().as_millis();
     let full = bytes.sample().bytes_read;
     let bytes = Arc::new(ScanProgress::default());
@@ -188,10 +202,15 @@ async fn killed_scan_reuses_committed_files() {
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
     let started = Instant::now();
-    assert!(prepare(request, CancellationToken::new(), bytes.clone())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(prepare(
+        request,
+        CancellationToken::new(),
+        bytes.clone(),
+        InventoryPolicy::Preserve
+    )
+    .await
+    .unwrap()
+    .is_none());
     let restarted = bytes.sample().bytes_read;
     assert_eq!(bytes.sample().total_bytes, Some(restarted));
     assert!(committed > 0 && restarted > 0);

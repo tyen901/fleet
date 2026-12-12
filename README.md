@@ -26,6 +26,19 @@ Both binaries accept `--config-dir <path>` to select their settings, profiles an
 sync state explicitly. Runtime environment overrides and simulated operations are
 not supported.
 
+### Sync and repair
+
+Use a dedicated folder for each profile. **Sync deletes extra files and
+directories automatically, without prompting or making backups.** This also
+applies when Update, Repair or Validate files starts a sync. Fleet leaves
+private `.fleet` and `.flux` directories alone.
+
+The first sync of an existing installation checks local files and reuses
+matching data. A missing inventory means Fleet still needs to check the files.
+If Fleet reports a corrupt inventory, use **Repair** or `fleet-cli sync` to
+rebuild it from the folder. If a sync needs more disk space, Fleet reports the
+minimum required, the available space and how much more to free.
+
 ### Operation progress
 
 While Fleet walks the folder, it shows how many files it has found and their

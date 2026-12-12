@@ -9,6 +9,7 @@ pub enum LocalFileHealth {
     MissingDestination,
     ExpectedStateUnavailable,
     InventoryUnavailable,
+    InventoryCorrupt,
     Missing,
     Dirty,
     Clean,

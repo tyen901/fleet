@@ -6,7 +6,7 @@ mod commands;
 mod ui;
 
 #[derive(Parser)]
-#[command(author, version = env!("FLEET_CLI_VERSION"), about)]
+#[command(author, version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -29,7 +29,7 @@ pub enum Commands {
     /// Check profile health and list dirty/update status
     Check { profile_id: String },
 
-    /// Validate every managed file byte-for-byte
+    /// Verify local files and automatically sync differences, including deleting extra files
     Validate {
         profile_id: String,
         /// Disable progress bars/spinners (useful for clean debug logs).
@@ -37,7 +37,7 @@ pub enum Commands {
         no_progress: bool,
     },
 
-    /// Run a sync oneshot and print live progress
+    /// Mirror the repository into the destination, deleting extra files without prompting
     Sync {
         profile_id: String,
         /// Disable progress bars/spinners (useful for clean debug logs).

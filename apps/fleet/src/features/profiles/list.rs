@@ -15,7 +15,8 @@ use crate::style::{
     Button, ButtonVariant, ConfirmDialog, IconButton, Notice, NoticeTone, PageFooter,
 };
 use fleet_core::{
-    OperationKind, OperationTerminalStatus, ProfilePrimaryAction, RepoCheckFreshness,
+    LocalFileHealth, OperationKind, OperationTerminalStatus, ProfilePrimaryAction,
+    RepoCheckFreshness,
 };
 use icondata::{BsGear, BsPlusLg, BsThreeDots};
 
@@ -83,12 +84,13 @@ fn profile_row_view_state(
                     Some(action)
                 }
                 ProfilePrimaryAction::Sync
-                    if runtime
-                        .and_then(|entry| entry.repo_check.as_ref())
-                        .is_some_and(|report| {
-                            report.remote_revision.is_some()
-                                && report.freshness != RepoCheckFreshness::Error
-                        }) =>
+                    if status.local_health == LocalFileHealth::InventoryUnavailable
+                        || runtime
+                            .and_then(|entry| entry.repo_check.as_ref())
+                            .is_some_and(|report| {
+                                report.remote_revision.is_some()
+                                    && report.freshness != RepoCheckFreshness::Error
+                            }) =>
                 {
                     Some(ProfilePrimaryAction::Sync)
                 }
@@ -186,7 +188,6 @@ pub fn Profiles() -> Element {
 
     rsx! {
         div { class: "page-frame profiles-page",
-            crate::app::sky::SkyBackground { location: snapshot.settings.ui.sky_location }
             div { class: "page-frame__body",
                 if rows.is_empty() {
                     div { class: "profiles-page__empty",

@@ -53,6 +53,7 @@ pub(crate) fn print_check_report(repo: &RepoCheckReport, local: &LocalFileReport
             | LocalFileHealth::MissingDestination
             | LocalFileHealth::ExpectedStateUnavailable
             | LocalFileHealth::InventoryUnavailable
+            | LocalFileHealth::InventoryCorrupt
     ) {
         println!("sync_required: true");
     }

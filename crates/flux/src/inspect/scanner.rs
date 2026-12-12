@@ -1,4 +1,4 @@
-use super::{Files, Mode, Result, ScanProgress};
+use super::{Files, InspectionError, InventoryPolicy, Mode, Result, ScanProgress};
 use crate::{input::FLEET_DIRECTORY, inventory::Inventory, profile::read_recipe};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
@@ -82,12 +82,19 @@ impl Inspection<'_> {
         if self.mode == Mode::Verify {
             return Ok(None);
         }
-        Ok(
-            Inventory::lookup(&self.cached, path, stamp)?.map(|recipe| LocalFile {
-                stamp: stamp.clone(),
-                recipe,
-            }),
-        )
+        let recipe = match Inventory::lookup(&self.cached, path, stamp) {
+            // A malformed value needs only one fresh observation, not a database reset.
+            Err(InspectionError::InventoryCorrupt(_))
+                if self.mode == Mode::Prepare(InventoryPolicy::RebuildCorrupt) =>
+            {
+                return Ok(None)
+            }
+            result => result?,
+        };
+        Ok(recipe.map(|recipe| LocalFile {
+            stamp: stamp.clone(),
+            recipe,
+        }))
     }
 
     fn record_expected(&mut self, path: Arc<RelativePath>, file: LocalFile) {
@@ -274,7 +281,7 @@ impl Inspection<'_> {
                 visible = true;
                 if !self.goal.files().contains_key(&path) {
                     self.exact = false;
-                    if self.mode == Mode::Prepare {
+                    if matches!(self.mode, Mode::Prepare(_)) {
                         self.extras.push((path, meta.len()));
                     }
                     continue;

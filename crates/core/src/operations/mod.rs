@@ -1,5 +1,7 @@
 pub mod events;
 
+pub(crate) const INVENTORY_CORRUPT: &str = "inventory_corrupt";
+
 #[cfg(feature = "flux")]
 pub(crate) mod check;
 #[cfg(feature = "flux")]

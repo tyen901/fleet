@@ -216,7 +216,9 @@ fn run_local_swifty_repo_sync_flow(profile_id: &str) {
     );
 
     // Fleet can check and byte-verify with the materializer workspace entirely absent.
-    let workspace = dest_root.join(".flux");
+    let workspace = dest_root.join(".fleet").join("flux");
+    assert!(workspace.is_dir());
+    assert!(!dest_root.join(".flux").exists());
     let parked = run_root.join("staging");
     fs::rename(&workspace, &parked).unwrap();
     let payload_before = server.payload_bytes();
@@ -229,6 +231,7 @@ fn run_local_swifty_repo_sync_flow(profile_id: &str) {
     .contains("local_health: Clean"));
     run_cmd(&bin, &["sync", profile_id, "--no-progress"], &config_root);
     assert!(!workspace.exists());
+    assert!(!dest_root.join(".flux").exists());
     assert_eq!(server.payload_bytes(), payload_before);
     fs::rename(parked, workspace).unwrap();
 
@@ -341,25 +344,56 @@ fn run_local_swifty_repo_sync_flow(profile_id: &str) {
         .expect("target catalog");
     assert!(inventory_db.exists(), "inventory db missing");
 
-    fs::write(&inventory_db, b"corrupt inventory").expect("corrupt inventory database");
-    let out = run_cmd(&bin, &["check", profile_id], &config_root);
-    assert!(
-        out.contains("health: InventoryUnavailable") && out.contains("sync_required: true"),
-        "a rapid check must request sync when durable facts are unavailable, got: {out}"
+    // An existing installation may predate the inventory. No payload is needed
+    // to rebuild it, and neither private directory is a donor or cleanup target.
+    let old_workspace = dest_root.join(".flux");
+    fs::create_dir(&old_workspace).unwrap();
+    let old_state = old_workspace.join("untouched");
+    fs::write(&old_state, b"original").unwrap();
+    let payload = (server.payload_gets(), server.payload_bytes());
+    let check_inventory = |health: &str| {
+        let out = run_cmd(&bin, &["check", profile_id], &config_root);
+        assert!(
+            out.contains(&format!("health: {health}"))
+                && out.contains("sync_required: true")
+                && !out.contains("local_files_dirty: true"),
+            "missing facts must not imply changed payload, got: {out}"
+        );
+    };
+    let rebuild = || {
+        run_cmd(&bin, &["sync", profile_id, "--no-progress"], &config_root);
+        assert!(run_cmd(&bin, &["check", profile_id], &config_root).contains("health: Clean"));
+        assert_eq!((server.payload_gets(), server.payload_bytes()), payload);
+        assert_eq!(fs::read(&synced_file).unwrap(), server.example_file_bytes());
+        assert_eq!(fs::read(&protected).unwrap(), b"retained");
+        assert_eq!(fs::read(&old_state).unwrap(), b"original");
+    };
+    fs::remove_file(&inventory_db).unwrap();
+    check_inventory("InventoryUnavailable");
+    assert!(!inventory_db.exists());
+    rebuild();
+
+    let damaged = b"corrupt inventory";
+    fs::write(&inventory_db, damaged).unwrap();
+    check_inventory("InventoryCorrupt");
+    let failure = run_cmd_expect_failure(
+        &bin,
+        &["validate", profile_id, "--no-progress"],
+        &config_root,
     );
-    let failure =
-        run_cmd_expect_failure(&bin, &["sync", profile_id, "--no-progress"], &config_root);
-    assert!(
-        failure.contains("inventory"),
-        "corrupt durable facts must fail materialization until replaced, got: {failure}"
+    assert!(failure.contains("inventory_corrupt"), "{failure}");
+    assert_eq!(fs::read(&inventory_db).unwrap(), damaged);
+    // Without cached repository data Validate falls through to automatic
+    // Sync. It still cannot discard the damaged inventory on this path.
+    fs::rename(&repo_cache_dir, run_root.join("parked-repo")).unwrap();
+    let failure = run_cmd_expect_failure(
+        &bin,
+        &["validate", profile_id, "--no-progress"],
+        &config_root,
     );
-    fs::remove_file(&inventory_db).expect("remove corrupt disposable inventory");
-    run_cmd(&bin, &["sync", profile_id, "--no-progress"], &config_root);
-    let out = run_cmd(&bin, &["check", profile_id], &config_root);
-    assert!(
-        out.contains("health: Clean"),
-        "sync must recreate corrupt local knowledge and return to a clean state, got: {out}"
-    );
+    assert!(failure.contains("inventory_corrupt"), "{failure}");
+    assert_eq!(fs::read(&inventory_db).unwrap(), damaged);
+    rebuild();
 
     let _ = fs::remove_dir_all(run_root);
 }

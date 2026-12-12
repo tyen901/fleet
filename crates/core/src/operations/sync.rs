@@ -10,6 +10,7 @@ pub(crate) async fn sync(
     state_root: &Path,
     publisher: OperationPublisher,
     cancel: CancellationToken,
+    inventory_policy: fleet_flux::InventoryPolicy,
 ) -> Result<SyncReport, crate::ApiError> {
     publisher.stage(OperationStage::Validating);
     let dest = profile.dest_path().map_err(|error| {
@@ -44,7 +45,7 @@ pub(crate) async fn sync(
         ..Default::default()
     };
     let prepared = progress::scanning(&publisher, |bytes| {
-        fleet_flux::prepare(request, cancel.clone(), bytes)
+        fleet_flux::prepare(request, cancel.clone(), bytes, inventory_policy)
     })
     .await
     .map_err(|error| inventory_error(&cancel, error))?;
@@ -86,6 +87,9 @@ fn inventory_error(
     if let fleet_flux::InspectionError::Operation(operation) = error {
         return sync_error(cancel, operation);
     }
+    if matches!(error, fleet_flux::InspectionError::InventoryCorrupt(_)) {
+        return local_files::corrupt_inventory(error);
+    }
     crate::ApiError::reported(
         "sync_failed",
         "Sync failed: Could not access the local file inventory.",
@@ -101,8 +105,11 @@ fn sync_error(cancel: &CancellationToken, error: flux::Error) -> crate::ApiError
         flux::Error::Source(_) => {
             "Sync failed: Could not download a repository file. Try Sync again."
         }
-        flux::Error::InsufficientSpace { .. } => {
-            "Sync failed: Free up space in the destination and try again."
+        flux::Error::InsufficientSpace {
+            required,
+            available,
+        } => {
+            return crate::ApiError::insufficient_space(required, available);
         }
         _ => "Sync failed: Could not update local files. Check folder permissions and try again.",
     };
@@ -115,6 +122,22 @@ mod tests {
     use object_store::{ClientOptions, ObjectStoreExt};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn space_failure_reports_required_available_and_shortfall() {
+        let error = sync_error(
+            &CancellationToken::new(),
+            flux::Error::InsufficientSpace {
+                required: 3 << 30,
+                available: 5 << 29,
+            },
+        );
+        assert_eq!(error.code, "sync_failed");
+        assert_eq!(
+            error.message,
+            "Sync needs at least 3.0 GiB of free space. 2.5 GiB available. Free up 512.0 MiB more and try again."
+        );
+    }
 
     #[tokio::test]
     async fn http_error_body_is_logged_but_never_published_to_the_ui() {

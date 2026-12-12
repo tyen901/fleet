@@ -1,13 +1,19 @@
 mod progress;
 mod scanner;
-use crate::inventory::Inventory;
+use crate::inventory::{Inventory, InventoryPolicy};
 use flux::{LocalFile, Outcome, Request};
 pub use progress::{ScanProgress, ScanSample};
 use relative_path::RelativePath;
 use std::{collections::BTreeMap, future::Future, io, sync::Arc};
 use tokio_util::sync::CancellationToken;
+
+const FLUX_DIRECTORY: &str = "flux";
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
+    #[error("inventory is missing")]
+    InventoryMissing,
+    #[error("inventory is corrupt: {0}")]
+    InventoryCorrupt(String),
     #[error("inventory: {0}")]
     Inventory(String),
     #[error(transparent)]
@@ -19,10 +25,10 @@ pub enum InspectionError {
 }
 type Result<T> = std::result::Result<T, InspectionError>;
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     Check,
     Verify,
-    Prepare,
+    Prepare(InventoryPolicy),
 }
 type Files = BTreeMap<Arc<RelativePath>, LocalFile>;
 pub struct Prepared {
@@ -32,8 +38,10 @@ pub struct Prepared {
 impl Prepared {
     pub fn materialize(
         self,
-        options: flux::Options,
+        mut options: flux::Options,
     ) -> (impl Future<Output = Result<Outcome>>, flux::ProgressMonitor) {
+        options.workspace =
+            Some(RelativePath::new(crate::input::FLEET_DIRECTORY).join(FLUX_DIRECTORY));
         let goal = self.request.goal.clone();
         let (run, monitor) = flux::materialize(self.request, options);
         (
@@ -73,16 +81,15 @@ async fn inspect(
         if cancel.is_cancelled() {
             return Err(flux::Error::Cancelled.into());
         }
-        let root = scanner::root(&request.target, mode == Mode::Prepare)?;
-        let Some(inventory) = Inventory::open(&root, mode != Mode::Check)? else {
-            return Ok((false, None));
-        };
+        let preparing = matches!(mode, Mode::Prepare(_));
+        let root = scanner::root(&request.target, preparing)?;
+        let inventory = Inventory::open(&root, mode)?;
         let (exact, files) =
             scanner::observe(&root, &inventory, &request.goal, mode, &cancel, &progress)?;
         if cancel.is_cancelled() {
             return Err(flux::Error::Cancelled.into());
         }
-        if exact || mode != Mode::Prepare {
+        if exact || !preparing {
             return Ok((exact, None));
         }
         request.local = files.into();
@@ -106,8 +113,11 @@ pub async fn prepare(
     request: Request,
     cancel: CancellationToken,
     progress: Arc<ScanProgress>,
+    policy: InventoryPolicy,
 ) -> Result<Option<Prepared>> {
-    Ok(inspect(request, Mode::Prepare, cancel, progress).await?.1)
+    Ok(inspect(request, Mode::Prepare(policy), cancel, progress)
+        .await?
+        .1)
 }
 
 #[cfg(test)]
