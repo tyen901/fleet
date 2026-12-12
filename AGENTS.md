@@ -1,8 +1,15 @@
 # Fleet contributor guide
 
-See [README.md](README.md) for setup and build variants. Use
-[ARCHITECTURE.md](ARCHITECTURE.md) when changing shared workflows, sync,
+Use [ARCHITECTURE.md](ARCHITECTURE.md) when changing shared workflows, sync,
 inventory, or error handling at app boundaries.
+
+## Building
+
+The default build requires Git access to the pinned Flux and Swifty dependencies.
+Run `cargo build --workspace --locked` or `npm run build`. For the UI alone,
+use `cargo build -p fleet --no-default-features --locked` or `npm run build:no-flux`.
+Both the desktop app and CLI accept `--config-dir <path>` for isolated settings
+and profiles.
 
 ## Verification
 
