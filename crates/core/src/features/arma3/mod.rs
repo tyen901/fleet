@@ -1,5 +1,3 @@
-#[cfg(feature = "flux")]
-use crate::operations::local_files;
 use crate::ApiError;
 use crate::Core;
 use fleet_arma3::{
@@ -10,10 +8,10 @@ use fleet_domain::health::LocalFileReport;
 use fleet_domain::LocalFileHealth;
 use fleet_domain::{
     types::{ProfileServerInfo, RepoServer},
-    validated_repo_url, AppSettings, Arma3LaunchMethod, Profile, ProfileId,
+    AppSettings, Arma3LaunchMethod, Profile, ProfileId,
 };
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::info;
 
 #[derive(Clone, Debug, Serialize)]
@@ -27,6 +25,7 @@ pub struct ArmaLaunchResult {
 enum ActionKind {
     Launch,
     Join,
+    JoinIfAvailable,
 }
 
 impl Core {
@@ -50,7 +49,14 @@ impl Core {
         extra_args: Option<Vec<String>>,
         dry_run: bool,
     ) -> Result<ArmaLaunchResult, ApiError> {
-        self.arma3_run_action_by_profile_id(profile_id, ActionKind::Join, extra_args, dry_run)
+        // CLI callers may supply their own connection parameters. The desktop
+        // Join button always requires an installed, usable server.
+        let action = if self.is_desktop() {
+            ActionKind::Join
+        } else {
+            ActionKind::JoinIfAvailable
+        };
+        self.arma3_run_action_by_profile_id(profile_id, action, extra_args, dry_run)
             .await
     }
 
@@ -61,59 +67,52 @@ impl Core {
         extra_args: Option<Vec<String>>,
         dry_run: bool,
     ) -> Result<ArmaLaunchResult, ApiError> {
-        let operations = self.operation_runtime();
-        operations.cancel_update_check(self, &profile_id).await?;
-        let _reservation = operations.reserve_profile_mutation(profile_id.clone())?;
+        let (reservation, inspection) = self
+            .operation_runtime()
+            .reserve_for_action(profile_id.clone())
+            .await?;
         let profile = self
             .load_profile(&profile_id)
             .await
             .map_err(|e| ApiError::reported("not_found", "Could not load the profile.", e))?;
-        let local_check = self.launch_local_check(&profile).await?;
-        validate_launch_compatibility(&local_check)?;
+        let (_reservation, inspected) = match inspection {
+            Some(result) => (reservation, result?),
+            None => {
+                // Navigating away can drop the caller. Keep the profile reserved
+                // until the blocking inventory worker has actually stopped.
+                let core = self.clone();
+                let target = profile.clone();
+                tokio::spawn(async move {
+                    let result = core.inspect_for_play(&target).await?;
+                    Ok::<_, ApiError>((reservation, result))
+                })
+                .await
+                .map_err(|error| {
+                    ApiError::reported("local_check", "Could not check the local files.", error)
+                })??
+            }
+        };
+        validate_launch_compatibility(&inspected.report)?;
         let mut settings = self
             .load_settings()
             .await
             .map_err(|e| ApiError::reported("settings_error", "Could not load settings.", e))?;
+        let args = build_args(
+            &profile,
+            &settings,
+            action,
+            extra_args.unwrap_or_default(),
+            &inspected.servers,
+        )?;
         self.ensure_arma3_settings(&mut settings).await?;
-
         arma3_execute(
             &profile,
             &settings,
             action,
-            extra_args,
+            args,
             dry_run,
-            &self.profile_state_root_dir().map_err(|e| {
-                ApiError::reported(
-                    "state_root",
-                    "Could not access Fleet data. Check folder permissions.",
-                    e,
-                )
-            })?,
+            &inspected.mod_names,
         )
-    }
-
-    #[cfg(feature = "flux")]
-    async fn launch_local_check(&self, profile: &Profile) -> Result<LocalFileReport, ApiError> {
-        let state_root = self.profile_state_root_dir().map_err(|err| {
-            ApiError::reported(
-                "state_root",
-                "Could not access Fleet data. Check folder permissions.",
-                err,
-            )
-        })?;
-
-        local_files::inspect(
-            profile,
-            &state_root,
-            tokio_util::sync::CancellationToken::new(),
-            local_files::Inspection::Check,
-        )
-        .await
-    }
-
-    #[cfg(not(feature = "flux"))]
-    async fn launch_local_check(&self, _profile: &Profile) -> Result<LocalFileReport, ApiError> {
-        Err(crate::operations::backend_unavailable())
     }
 
     async fn ensure_arma3_settings(&self, settings: &mut AppSettings) -> Result<(), ApiError> {
@@ -136,18 +135,11 @@ fn arma3_execute(
     profile: &Profile,
     settings: &AppSettings,
     kind: ActionKind,
-    extra_args: Option<Vec<String>>,
+    args: Vec<String>,
     dry_run: bool,
-    state_root: &Path,
+    mod_names: &[String],
 ) -> Result<ArmaLaunchResult, ApiError> {
-    let command = build_launch(
-        profile,
-        settings,
-        kind,
-        extra_args.unwrap_or_default(),
-        state_root,
-    )
-    .map_err(launch_error)?;
+    let command = build_launch(profile, settings, args, mod_names).map_err(launch_error)?;
 
     let pid = if dry_run {
         None
@@ -198,9 +190,8 @@ fn launch_error(error: Arma3Error) -> ApiError {
 fn build_launch(
     profile: &Profile,
     settings: &AppSettings,
-    kind: ActionKind,
-    extra_args: Vec<String>,
-    state_root: &Path,
+    args: Vec<String>,
+    mod_names: &[String],
 ) -> Result<LaunchCommand, Arma3Error> {
     let game_dir = resolve_game_dir(settings)?;
     let resolved_mode = resolve_launch_mode(settings)?;
@@ -208,9 +199,7 @@ fn build_launch(
     let install = Arma3Install { dir: game_dir };
     install.validate()?;
 
-    let mod_list = build_mod_list(profile, state_root)?;
-
-    let args = build_args(profile, settings, kind, extra_args, state_root)?;
+    let mod_list = build_mod_list(profile, mod_names)?;
 
     let mut req = LaunchRequest::new(resolved_mode.wrapper_method, mod_list);
     req.args = args;
@@ -321,24 +310,30 @@ fn build_args(
     settings: &AppSettings,
     kind: ActionKind,
     extra_args: Vec<String>,
-    state_root: &Path,
-) -> Result<Vec<String>, Arma3Error> {
-    let mut args = if !profile.launch_params.trim().is_empty() {
-        parse_args(&profile.launch_params)?
+    servers: &[RepoServer],
+) -> Result<Vec<String>, ApiError> {
+    let params = if profile.launch_params.trim().is_empty() {
+        &settings.arma3.arma3_default_args
     } else {
-        parse_args(&settings.arma3.arma3_default_args)?
+        &profile.launch_params
     };
+    let mut args = parse_args(params).map_err(launch_error)?;
 
     let has_connect_override = extra_args
         .iter()
         .any(|argument| argument.starts_with("-connect=") || argument == "-connect");
 
-    if kind == ActionKind::Join && !has_connect_override {
-        if let Some(server) = resolve_join_server(profile, state_root)? {
+    if kind != ActionKind::Launch && !has_connect_override {
+        if let Some(server) = select_join_server(profile.arma3_server.as_ref(), servers) {
             args.extend(server_join_args(
                 &server.address,
                 server.port,
                 &server.password,
+            ));
+        } else if kind == ActionKind::Join {
+            return Err(ApiError::new(
+                "join_server_unavailable",
+                "This profile has no server to join. Use Launch to start Arma 3.",
             ));
         }
     }
@@ -348,40 +343,34 @@ fn build_args(
     Ok(args)
 }
 
-fn resolve_join_server(
-    profile: &Profile,
-    state_root: &Path,
-) -> Result<Option<ProfileServerInfo>, Arma3Error> {
-    let cached = crate::features::profiles::load_cached_repo_servers_blocking(
-        profile,
-        state_root.to_path_buf(),
-    )
-    .map_err(|e| Arma3Error::Io(std::io::Error::other(e.message)))?;
+fn valid_join_address(address: &str) -> bool {
+    let address = address.trim();
+    !address.is_empty() && !address.contains(|ch: char| ch.is_whitespace() || ch.is_control())
+}
 
-    Ok(select_join_server(
-        profile.arma3_server.as_ref(),
-        cached.as_deref(),
-    ))
+pub(crate) fn has_join_server(servers: &[RepoServer]) -> bool {
+    servers
+        .iter()
+        .any(|server| valid_join_address(&server.address))
 }
 
 fn select_join_server(
     saved: Option<&ProfileServerInfo>,
-    cached: Option<&[RepoServer]>,
+    servers: &[RepoServer],
 ) -> Option<ProfileServerInfo> {
-    let Some(cached) = cached else {
-        return saved.cloned();
-    };
-
-    if let Some(saved_server) = saved {
-        let exists_in_cache = cached.iter().any(|server| {
-            server.address.trim() == saved_server.address.trim() && server.port == saved_server.port
-        });
-        if exists_in_cache {
-            return Some(saved_server.clone());
+    let mut fallback = None;
+    for server in servers {
+        if !valid_join_address(&server.address) {
+            continue;
         }
+        if saved.is_some_and(|saved| {
+            server.address.trim() == saved.address.trim() && server.port == saved.port
+        }) {
+            return saved.cloned();
+        }
+        fallback.get_or_insert(server);
     }
-
-    cached.first().map(|server| ProfileServerInfo {
+    fallback.map(|server| ProfileServerInfo {
         address: server.address.clone(),
         port: server.port,
         password: server.password.clone(),
@@ -389,11 +378,10 @@ fn select_join_server(
 }
 
 pub fn server_join_args(address: &str, port: u16, password: &str) -> Vec<String> {
-    let address = address.trim();
-    if address.is_empty() {
+    if !valid_join_address(address) {
         return Vec::new();
     }
-
+    let address = address.trim();
     let mut args = vec![format!("-connect={address}"), format!("-port={port}")];
     if !password.trim().is_empty() {
         args.push(format!("-password={password}"));
@@ -401,49 +389,18 @@ pub fn server_join_args(address: &str, port: u16, password: &str) -> Vec<String>
     args
 }
 
-fn build_mod_list(profile: &Profile, state_root: &Path) -> Result<ModList, Arma3Error> {
+fn build_mod_list(profile: &Profile, mod_names: &[String]) -> Result<ModList, Arma3Error> {
     let root = profile.dest_path().map_err(|e| {
         Arma3Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             e.to_string(),
         ))
     })?;
-    let repo_mods = discover_mods_from_repo(profile, &root, state_root)?;
+    let repo_mods = mod_names.iter().map(|name| root.join(name)).collect();
     let repo_mod_list = ModList::validate_and_normalize(repo_mods)?;
     let mut mod_paths = repo_mod_list.paths().to_vec();
     append_unique_paths(&mut mod_paths, additional_mod_folders(profile));
     Ok(ModList::new(mod_paths))
-}
-
-fn discover_mods_from_repo(
-    profile: &Profile,
-    root: &Path,
-    state_root: &Path,
-) -> Result<Vec<PathBuf>, Arma3Error> {
-    let repo_url = validated_repo_url(&profile.source).map_err(|error| {
-        Arma3Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
-    })?;
-
-    let cache_root = fleet_domain::repo_cache_dir(state_root, &profile.id);
-    let mod_names = match swifty_repo::enabled_mod_names(&cache_root, repo_url) {
-        Ok(Some(names)) => names,
-        Ok(None) => {
-            return Err(Arma3Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "local swifty cache missing; sync the profile first",
-            )));
-        }
-        Err(e) => {
-            return Err(Arma3Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e.to_string(),
-            )));
-        }
-    };
-
-    let mut out: Vec<PathBuf> = mod_names.into_iter().map(|m| root.join(m)).collect();
-    out.sort_by(|a: &PathBuf, b: &PathBuf| a.to_string_lossy().cmp(&b.to_string_lossy()));
-    Ok(out)
 }
 
 // Additional mod folders are appended to the mod list verbatim; the game
@@ -598,9 +555,10 @@ fn validate_launch_compatibility(report: &LocalFileReport) -> Result<(), ApiErro
 #[cfg(test)]
 mod tests {
     use super::{
-        additional_mod_folders, append_unique_paths, build_args, build_template_command,
-        custom_launch_template_preview, expand_custom_launch_template, resolve_launch_mode,
-        select_join_server, validate_launch_compatibility, ActionKind,
+        additional_mod_folders, append_unique_paths, build_args, build_mod_list,
+        build_template_command, custom_launch_template_preview, expand_custom_launch_template,
+        has_join_server, resolve_launch_mode, select_join_server, validate_launch_compatibility,
+        ActionKind,
     };
     use fleet_arma3::LaunchMethod;
     use fleet_domain::health::{LocalFileHealth, LocalFileReport};
@@ -632,14 +590,7 @@ mod tests {
         let mut settings = default_settings();
         settings.arma3.arma3_default_args = "-baz".into();
 
-        let args = build_args(
-            &profile,
-            &settings,
-            ActionKind::Launch,
-            Vec::new(),
-            tempfile::tempdir().unwrap().path(),
-        )
-        .unwrap();
+        let args = build_args(&profile, &settings, ActionKind::Launch, Vec::new(), &[]).unwrap();
         assert!(args.contains(&"-foo".to_string()));
         assert!(args.contains(&"-bar".to_string()));
         assert!(!args.contains(&"-baz".to_string()));
@@ -647,22 +598,17 @@ mod tests {
 
     #[test]
     fn build_args_join_adds_connect_when_missing() {
-        let mut profile = default_profile();
-        profile.arma3_server = Some(ProfileServerInfo {
+        let profile = default_profile();
+        let servers = [RepoServer {
             address: "127.0.0.1".into(),
             port: 2302,
             password: "pw".into(),
-        });
+        }];
 
-        let settings = default_settings();
-        let args = build_args(
-            &profile,
-            &settings,
-            ActionKind::Join,
-            Vec::new(),
-            tempfile::tempdir().unwrap().path(),
-        )
-        .unwrap();
+        let mut settings = default_settings();
+        settings.arma3.arma3_default_args = "-noSplash".into();
+        let args = build_args(&profile, &settings, ActionKind::Join, Vec::new(), &servers).unwrap();
+        assert_eq!(args[0], "-noSplash");
         assert!(args.contains(&"-connect=127.0.0.1".to_string()));
         assert!(args.contains(&"-port=2302".to_string()));
         assert!(args.contains(&"-password=pw".to_string()));
@@ -679,18 +625,74 @@ mod tests {
 
         let settings = default_settings();
         let extra = vec!["-connect=1.2.3.4".to_string()];
-        let args = build_args(
-            &profile,
-            &settings,
-            ActionKind::Join,
-            extra,
-            tempfile::tempdir().unwrap().path(),
-        )
-        .unwrap();
+        let args = build_args(&profile, &settings, ActionKind::Join, extra, &[]).unwrap();
         assert!(args.contains(&"-connect=1.2.3.4".to_string()));
         assert!(!args.contains(&"-connect=127.0.0.1".to_string()));
         assert!(!args.contains(&"-port=2302".to_string()));
         assert!(!args.contains(&"-password=pw".to_string()));
+    }
+
+    #[test]
+    fn join_rejects_empty_installed_server_list_even_with_a_saved_server() {
+        let mut profile = default_profile();
+        profile.arma3_server = Some(ProfileServerInfo {
+            address: "stale.example".into(),
+            port: 2302,
+            password: "old".into(),
+        });
+        assert!(!has_join_server(&[]));
+        let settings = default_settings();
+        let err = build_args(&profile, &settings, ActionKind::Join, Vec::new(), &[]).unwrap_err();
+        assert_eq!(err.code, "join_server_unavailable");
+        let cli = build_args(
+            &profile,
+            &settings,
+            ActionKind::JoinIfAvailable,
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+        assert!(cli.is_empty());
+        let args = build_args(&profile, &settings, ActionKind::Launch, Vec::new(), &[]).unwrap();
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn join_availability_and_selection_skip_unusable_addresses() {
+        let mut servers = vec![
+            RepoServer {
+                address: "  ".into(),
+                port: 2302,
+                password: String::new(),
+            },
+            RepoServer {
+                address: "bad host".into(),
+                port: 2302,
+                password: String::new(),
+            },
+        ];
+        assert!(!has_join_server(&servers));
+        assert!(select_join_server(None, &servers).is_none());
+        servers.push(RepoServer {
+            address: "current.example".into(),
+            port: 2402,
+            password: String::new(),
+        });
+        assert!(has_join_server(&servers));
+        let selected = select_join_server(None, &servers).unwrap();
+        assert_eq!(selected.address, "current.example");
+    }
+
+    #[test]
+    fn installed_mod_names_and_additional_paths_need_no_further_cache_reads() {
+        let folder = tempfile::tempdir().unwrap();
+        let installed = folder.path().join("@installed");
+        std::fs::create_dir(&installed).unwrap();
+        let mut profile = default_profile();
+        profile.destination = folder.path().to_string_lossy().into_owned();
+        profile.additional_mod_folders = vec!["@extra".into()];
+        let mods = build_mod_list(&profile, &["@installed".into()]).unwrap();
+        assert_eq!(mods.paths(), &[installed, PathBuf::from("@extra")]);
     }
 
     #[test]
@@ -735,7 +737,7 @@ mod tests {
             password: "cache".into(),
         }];
 
-        let selected = select_join_server(Some(&saved), Some(&cached)).expect("selected");
+        let selected = select_join_server(Some(&saved), &cached).expect("selected");
         assert_eq!(selected, saved);
     }
 
@@ -747,7 +749,7 @@ mod tests {
             password: "pw".into(),
         }];
 
-        let selected = select_join_server(None, Some(&cached)).expect("selected");
+        let selected = select_join_server(None, &cached).expect("selected");
         assert_eq!(selected.address, "10.0.0.1");
         assert_eq!(selected.port, 2303);
         assert_eq!(selected.password, "pw");
@@ -766,7 +768,7 @@ mod tests {
             password: "new".into(),
         }];
 
-        let selected = select_join_server(Some(&saved), Some(&cached)).expect("selected");
+        let selected = select_join_server(Some(&saved), &cached).expect("selected");
         assert_eq!(selected.address, "current.example");
         assert_eq!(selected.port, 2402);
         assert_eq!(selected.password, "new");

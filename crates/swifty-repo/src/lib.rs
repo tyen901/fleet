@@ -103,11 +103,6 @@ pub fn load_cached_repo_blocking(
     Ok(Some(cache))
 }
 
-pub fn enabled_mod_names(cache_root: &Path, repo_url: &str) -> Result<Option<Vec<String>>> {
-    Ok(load_cached_repo_blocking(cache_root, repo_url)?
-        .map(|cache| collect_enabled_mod_names(cache.repo)))
-}
-
 #[async_trait]
 impl RepoCacheStore for FsRepoCacheStore {
     async fn load_repo_cache(&self, repo_url: &str) -> Result<Option<RepoCacheBlob>> {
@@ -212,7 +207,7 @@ pub fn repo_blob_revision(cache: &RepoCacheBlob) -> Option<String> {
     None
 }
 
-fn collect_enabled_mod_names(repo: swifty_artifacts::RepoSpec) -> Vec<String> {
+pub fn collect_enabled_mod_names(repo: swifty_artifacts::RepoSpec) -> Vec<String> {
     let mut names: Vec<String> = repo
         .required_mods
         .into_iter()
@@ -476,50 +471,34 @@ pub async fn probe_repo_freshness(
     let repo_headers =
         build_conditional_headers(cache_opt.as_ref().and_then(|c| c.repo_http.as_ref()))?;
     let repo_id = repo_manifest_id(repo_url);
-    let repo_fetch = match downloads
+    let repo_fetch = downloads
         .download_one(repo_id.as_str(), repo_url, repo_headers)
-        .await
-        .with_context(|| format!("probe repo manifest {repo_url}"))
-    {
-        Ok(fetch) => fetch,
-        Err(_) => {
-            return Ok(RepoProbeResult {
-                local_revision,
-                remote_revision: None,
-                freshness: RepoFreshness::Error,
-            });
+        .await;
+    let (remote_revision, freshness) = match repo_fetch {
+        Err(_) => (None, RepoFreshness::Error),
+        Ok(DownloadResult::NotModified) => {
+            if cache_opt.is_none() {
+                anyhow::bail!("received 304 for repo.json but no cache exists");
+            }
+            (local_revision.clone(), RepoFreshness::UpToDate)
+        }
+        Ok(DownloadResult::Downloaded(outcome)) => {
+            let revision = fleet_domain::hash::sha1_hex(&outcome.bytes);
+            match local_revision.as_deref() {
+                Some(local) if local == revision => (Some(revision), RepoFreshness::UpToDate),
+                _ if swifty_artifacts::read_repo_json(&outcome.bytes).is_err() => {
+                    (None, RepoFreshness::Error)
+                }
+                Some(_) => (Some(revision), RepoFreshness::UpdateAvailable),
+                None => (Some(revision), RepoFreshness::Unknown),
+            }
         }
     };
-
-    match (cache_opt, repo_fetch) {
-        (Some(cache), DownloadResult::NotModified) => Ok(RepoProbeResult {
-            local_revision,
-            remote_revision: cache.repo_json_checksum.or_else(|| {
-                let checksum = cache.repo.checksum.trim();
-                (!checksum.is_empty()).then(|| checksum.to_string())
-            }),
-            freshness: RepoFreshness::UpToDate,
-        }),
-        (cache_opt, DownloadResult::Downloaded(outcome)) => {
-            let bytes = outcome.bytes;
-            let remote_revision = Some(fleet_domain::hash::sha1_hex(&bytes));
-            let freshness = match cache_opt.as_ref().and_then(repo_blob_revision).as_deref() {
-                Some(local) if Some(local.to_string()) == remote_revision => {
-                    RepoFreshness::UpToDate
-                }
-                Some(_) => RepoFreshness::UpdateAvailable,
-                None => RepoFreshness::Unknown,
-            };
-            Ok(RepoProbeResult {
-                local_revision,
-                remote_revision,
-                freshness,
-            })
-        }
-        (None, DownloadResult::NotModified) => {
-            anyhow::bail!("received 304 for repo.json but no cache exists")
-        }
-    }
+    Ok(RepoProbeResult {
+        local_revision,
+        remote_revision,
+        freshness,
+    })
 }
 
 async fn sync_repo_icon(
@@ -805,6 +784,14 @@ mod tests {
         conditional_304: bool,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let body = serde_json::to_string(repo).expect("serialize repo");
+        spawn_repo_body(body, etag, conditional_304).await
+    }
+
+    async fn spawn_repo_body(
+        body: String,
+        etag: &str,
+        conditional_304: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let state = RepoServerState {
             body: Arc::new(body),
             etag: etag.to_string(),
@@ -992,13 +979,15 @@ mod tests {
         server.abort();
     }
 
+    fn manifest_revision(repo: &swifty_artifacts::RepoSpec) -> String {
+        fleet_domain::hash::sha1_hex(&serde_json::to_vec(repo).unwrap())
+    }
+
     #[tokio::test]
     async fn probe_repo_freshness_is_read_only_for_not_modified_repo() {
         let repo = empty_repo_spec("0000000000000000000000000000000000000000");
         let (repo_url, server) = spawn_repo_server(&repo, "\"etag-v1\"", true).await;
-        let checksum = fleet_domain::hash::sha1_hex(
-            serde_json::to_string(&repo).expect("serialize").as_bytes(),
-        );
+        let checksum = manifest_revision(&repo);
         let store = MockStore::with_cache(make_cache_blob(
             &repo_url,
             repo,
@@ -1019,42 +1008,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_repo_freshness_rejects_invalid_200_without_publishing_a_revision() {
+        let downloads = DownloadService::new_default();
+        for body in ["<html>Sign in</html>", r#"{"error":"unavailable"}"#] {
+            let (repo_url, server) = spawn_repo_body(body.to_string(), "", false).await;
+            let cached = empty_repo_spec("previous");
+            let revision = manifest_revision(&cached);
+            let store = MockStore::with_cache(make_cache_blob(
+                &repo_url,
+                cached,
+                Some(revision.clone()),
+                None,
+                BTreeMap::new(),
+            ));
+            for (store, local_revision) in [(store, Some(revision)), (MockStore::empty(), None)] {
+                let result = probe_repo_freshness(&repo_url, &store, &downloads)
+                    .await
+                    .unwrap();
+                assert_eq!(result.freshness, RepoFreshness::Error);
+                assert_eq!(result.local_revision, local_revision);
+                assert_eq!(result.remote_revision, None);
+                assert_eq!(store.save_calls(), 0);
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn probe_repo_freshness_detects_update_without_writing_cache() {
         let old_repo = empty_repo_spec("0000000000000000000000000000000000000000");
-        let new_repo = empty_repo_spec("1111111111111111111111111111111111111111");
+        let new_repo = repo_with_required_mod(
+            "1111111111111111111111111111111111111111",
+            "ace",
+            "11111111111111111111111111111111",
+        );
         let (repo_url, server) = spawn_repo_server(&new_repo, "\"etag-v2\"", false).await;
-        let old_checksum = fleet_domain::hash::sha1_hex(
-            serde_json::to_string(&old_repo)
-                .expect("serialize old repo")
-                .as_bytes(),
-        );
-        let new_checksum = fleet_domain::hash::sha1_hex(
-            serde_json::to_string(&new_repo)
-                .expect("serialize new repo")
-                .as_bytes(),
-        );
-        let store = MockStore::with_cache(make_cache_blob(
-            &repo_url,
-            old_repo,
-            Some(old_checksum.clone()),
-            None,
-            BTreeMap::new(),
-        ));
-
-        let result = probe_repo_freshness(&repo_url, &store, &DownloadService::new_default())
-            .await
-            .expect("probe freshness");
-
-        assert_eq!(
-            result.local_revision.as_deref(),
-            Some(old_checksum.as_str())
-        );
-        assert_eq!(
-            result.remote_revision.as_deref(),
-            Some(new_checksum.as_str())
-        );
-        assert_eq!(result.freshness, RepoFreshness::UpdateAvailable);
-        assert_eq!(store.save_calls(), 0);
+        let downloads = DownloadService::new_default();
+        let remote_revision = manifest_revision(&new_repo);
+        for (cached, freshness) in [
+            (Some(old_repo), RepoFreshness::UpdateAvailable),
+            (Some(new_repo), RepoFreshness::UpToDate),
+            (None, RepoFreshness::Unknown),
+        ] {
+            let local_revision = cached.as_ref().map(manifest_revision);
+            let store = match cached {
+                Some(repo) => MockStore::with_cache(make_cache_blob(
+                    &repo_url,
+                    repo,
+                    local_revision.clone(),
+                    None,
+                    BTreeMap::new(),
+                )),
+                None => MockStore::empty(),
+            };
+            let result = probe_repo_freshness(&repo_url, &store, &downloads)
+                .await
+                .unwrap();
+            assert_eq!(result.local_revision, local_revision);
+            assert_eq!(result.remote_revision.as_ref(), Some(&remote_revision));
+            assert_eq!(result.freshness, freshness);
+            assert_eq!(store.save_calls(), 0);
+        }
         server.abort();
     }
 }

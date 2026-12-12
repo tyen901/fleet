@@ -13,6 +13,14 @@ use std::{collections::BTreeMap, io, sync::Arc};
 mod tests;
 
 const DATABASE_FILE: &str = "swifty-inventory-v1.redb";
+
+/// A hint for the desktop while the actual inventory is being checked.
+pub fn has_inventory(target: &std::path::Path) -> bool {
+    target
+        .join(crate::input::FLEET_DIRECTORY)
+        .join(DATABASE_FILE)
+        .is_file()
+}
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("recipes");
 type Result<T> = std::result::Result<T, InspectionError>;
 

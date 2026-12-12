@@ -9,6 +9,11 @@ Swifty manifests into ordered recipes and repository ranges. Fleet scans local f
 
 ## Operations
 
+The desktop checks each installation independently of its remote update check.
+Launch and Join can claim a running local check and keep the profile lock through
+game startup. The remote check holds no lock. A manual check shares an active
+request and reports any error without clearing a confirmed update.
+
 Pass cancellation through to workers and keep concurrency and queues bounded.
 Hold the profile operation lock until workers exit, including on cancellation.
 Derive progress from work already performed and report completion from the

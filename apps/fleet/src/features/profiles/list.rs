@@ -32,50 +32,47 @@ struct ProfileRowViewState {
     name: String,
     icon_src: Option<String>,
     can_launch: bool,
-    has_join_server: bool,
+    can_join: bool,
     destination: String,
+    can_open_folder: bool,
     can_verify: bool,
     can_check: bool,
-    launch_loading: bool,
-    join_loading: bool,
+    manual_check_failed: bool,
     needs_fix: bool,
     sync_action: Option<ProfilePrimaryAction>,
     active: Option<fleet_core::ActiveOperationState>,
-    failed_operation: Option<(OperationKind, String)>,
+    operation_error: Option<String>,
 }
 
 fn profile_row_view_state(
     core: &fleet_core::Core,
     snapshot: &fleet_core::AppState,
-    profile_id: &str,
-    profile_name: &str,
-    launching_profile_id: Option<&str>,
-    joining_profile_id: Option<&str>,
+    profile: &fleet_core::Profile,
 ) -> ProfileRowViewState {
-    let profile = snapshot.profiles.get(profile_id);
-    let runtime = snapshot.profile_runtime_by_id.get(profile_id);
+    let runtime = snapshot.profile_runtime_by_id.get(&profile.id);
     let status = runtime.map(|entry| &entry.status);
-    let launch_loading = launching_profile_id == Some(profile_id);
-    let join_loading = joining_profile_id == Some(profile_id);
-
-    let needs_fix = profile
-        .is_some_and(|profile| fleet_domain::validated_repo_url(&profile.source).is_err())
+    let needs_fix = fleet_domain::validated_repo_url(&profile.source).is_err()
         || status.is_some_and(|status| status.primary_action == ProfilePrimaryAction::FixProfile);
 
     ProfileRowViewState {
-        id: profile_id.to_string(),
-        name: profile_name.to_string(),
-        icon_src: profile.and_then(|profile| profile_icon_src(core, &snapshot.settings, profile)),
+        id: profile.id.clone(),
+        name: profile.name.clone(),
+        icon_src: profile_icon_src(core, &snapshot.settings, profile),
         can_launch: status.is_some_and(|status| status.can_launch),
-        has_join_server: runtime.is_some_and(|entry| !entry.repo_servers.is_empty())
-            || profile.is_some_and(|profile| profile.arma3_server.is_some()),
-        destination: profile
-            .map(|profile| profile.destination.clone())
-            .unwrap_or_default(),
+        can_join: status.is_some_and(|status| status.can_join),
+        destination: profile.destination.clone(),
+        can_open_folder: status.is_some_and(|state| {
+            state.can_launch
+                || !matches!(
+                    state.local_health,
+                    LocalFileHealth::Unknown
+                        | LocalFileHealth::InvalidProfile
+                        | LocalFileHealth::MissingDestination
+                )
+        }),
         can_verify: status.is_some_and(|status| status.actions.validate_enabled),
         can_check: status.is_none_or(|status| status.actions.check_enabled),
-        launch_loading,
-        join_loading,
+        manual_check_failed: status.is_some_and(|status| status.manual_check_failed),
         needs_fix,
         sync_action: status
             .filter(|status| !needs_fix && status.actions.sync_enabled)
@@ -97,15 +94,11 @@ fn profile_row_view_state(
                 _ => None,
             }),
         active: runtime.and_then(|runtime| runtime.active.clone()),
-        failed_operation: runtime
+        operation_error: runtime
             .and_then(|runtime| runtime.last_operation.as_ref())
             .filter(|outcome| outcome.status == OperationTerminalStatus::Failed)
-            .and_then(|outcome| {
-                outcome
-                    .error
-                    .as_ref()
-                    .map(|error| (outcome.operation, error.message.clone()))
-            }),
+            .and_then(|outcome| outcome.error.as_ref())
+            .map(|error| error.message.clone()),
     }
 }
 
@@ -114,11 +107,15 @@ fn spawn_game_start(
     feedback: ActionError,
     profile_id: String,
     kind: GameStartKind,
-    mut loading: Signal<Option<String>>,
+    mut loading: Signal<Option<GameStartKind>>,
 ) {
+    if loading().is_some() {
+        return;
+    }
     feedback.clear();
-    loading.set(Some(profile_id.clone()));
+    loading.set(Some(kind));
     spawn(async move {
+        let core = bridge.core();
         let action = match kind {
             GameStartKind::Launch => "launch",
             GameStartKind::Join => "join",
@@ -126,30 +123,16 @@ fn spawn_game_start(
         info!(profile_id = %profile_id, action, "arma3 start requested from profiles");
         let result = match kind {
             GameStartKind::Launch => {
-                bridge
-                    .core()
-                    .arma3_launch_by_profile_id(profile_id.clone(), None, false)
+                core.arma3_launch_by_profile_id(profile_id, None, false)
                     .await
             }
-            GameStartKind::Join => {
-                bridge
-                    .core()
-                    .arma3_join_by_profile_id(profile_id.clone(), None, false)
-                    .await
-            }
+            GameStartKind::Join => core.arma3_join_by_profile_id(profile_id, None, false).await,
         };
         match result {
-            Ok(_) => {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                if loading().as_deref() == Some(profile_id.as_str()) {
-                    loading.set(None);
-                }
-            }
-            Err(err) => {
-                loading.set(None);
-                feedback.set(&err);
-            }
+            Ok(_) => tokio::time::sleep(Duration::from_secs(10)).await,
+            Err(err) => feedback.set(&err),
         }
+        loading.set(None);
     });
 }
 
@@ -158,30 +141,11 @@ pub fn Profiles() -> Element {
     let bridge = use_context::<FleetBridge>();
     let store = use_context::<AppStore>();
     let nav = use_navigator();
-    let launching_profile_id = use_signal(|| None::<String>);
-    let joining_profile_id = use_signal(|| None::<String>);
-
-    let snapshot = (store.state)();
-    let mut profiles = snapshot
-        .profiles
-        .values()
-        .map(|profile| (profile.id.clone(), profile.name.clone()))
-        .collect::<Vec<_>>();
-    profiles.sort_by_key(|(_, name)| name.to_lowercase());
-
-    let rows = profiles
-        .iter()
-        .map(|(id, name)| {
-            profile_row_view_state(
-                &bridge.core(),
-                &snapshot,
-                id,
-                name,
-                launching_profile_id().as_deref(),
-                joining_profile_id().as_deref(),
-            )
-        })
-        .collect::<Vec<_>>();
+    let core = bridge.core();
+    let snapshot = store.state.read();
+    let mut profiles = snapshot.profiles.values().collect::<Vec<_>>();
+    profiles.sort_by_cached_key(|profile| profile.name.to_lowercase());
+    let has_profiles = !profiles.is_empty();
 
     let nav_for_new = nav;
     let nav_for_settings = nav;
@@ -189,7 +153,7 @@ pub fn Profiles() -> Element {
     rsx! {
         div { class: "page-frame profiles-page",
             div { class: "page-frame__body",
-                if rows.is_empty() {
+                if !has_profiles {
                     div { class: "profiles-page__empty",
                         Button {
                             onclick: move |_| { let _ = nav_for_new.push(Route::NewProfile {}); },
@@ -198,26 +162,10 @@ pub fn Profiles() -> Element {
                     }
                 } else {
                     div { class: "profiles-page__list", role: "list",
-                        for row in rows.iter().cloned() {
+                        for profile in profiles {
                             ProfileRow {
-                                key: "{row.id}",
-                                row,
-                                on_start: {
-                                    let bridge = bridge.clone();
-                                    move |(profile_id, kind, feedback): (String, GameStartKind, ActionError)| {
-                                        let loading = match kind {
-                                            GameStartKind::Launch => launching_profile_id,
-                                            GameStartKind::Join => joining_profile_id,
-                                        };
-                                        spawn_game_start(
-                                            bridge.clone(),
-                                            feedback.clone(),
-                                            profile_id,
-                                            kind,
-                                            loading,
-                                        );
-                                    }
-                                },
+                                key: "{profile.id}",
+                                row: profile_row_view_state(&core, &snapshot, profile),
                             }
                         }
                     }
@@ -226,7 +174,7 @@ pub fn Profiles() -> Element {
 
             PageFooter {
                 actions: Some(rsx! {
-                    if !rows.is_empty() {
+                    if has_profiles {
                         IconButton {
                             icon: BsPlusLg,
                             label: t!("new-profile"),
@@ -248,19 +196,14 @@ pub fn Profiles() -> Element {
     }
 }
 
-#[derive(Props, Clone, PartialEq)]
-struct ProfileRowProps {
-    row: ProfileRowViewState,
-    on_start: EventHandler<(String, GameStartKind, ActionError)>,
-}
-
 #[component]
-fn ProfileRow(props: ProfileRowProps) -> Element {
+fn ProfileRow(row: ProfileRowViewState) -> Element {
     let bridge = use_context::<FleetBridge>();
     let feedback = use_action_error();
     let delete_feedback = use_action_error();
     let nav = use_navigator();
-    let row = props.row.clone();
+    let starting = use_signal(|| None::<GameStartKind>);
+    let pending = use_signal(|| None::<OperationKind>);
 
     let mut delete_open = use_signal(|| false);
     let mut deleting = use_signal(|| false);
@@ -295,17 +238,28 @@ fn ProfileRow(props: ProfileRowProps) -> Element {
     let on_edit = EventHandler::new(move |_| {
         let _ = nav.push(edit_route.clone());
     });
-    let start_operation = |operation| {
+    let on_check = {
         let bridge = bridge.clone();
         let feedback = feedback.clone();
         let id = row.id.clone();
+        move |_| {
+            feedback.clear();
+            if let Err(err) = bridge.core().check_profile_updates(&id) {
+                feedback.set(&err);
+            }
+        }
+    };
+    let start_operation = |operation, action, reason| {
+        let bridge = bridge.clone();
+        let feedback = feedback.clone();
+        let id = row.id.clone();
+        let mut pending = pending;
         EventHandler::new(move |_| {
-            let (action, reason) = match operation {
-                OperationKind::Check => ("check", "start_check_failed"),
-                OperationKind::Sync => ("sync", "start_sync_failed"),
-                OperationKind::Validate => ("validate", "start_validate_failed"),
-            };
-            start_profile_operation(
+            if pending().is_some() || starting().is_some() {
+                return;
+            }
+            pending.set(Some(operation));
+            let request = start_profile_operation(
                 bridge.clone(),
                 feedback.clone(),
                 id.clone(),
@@ -313,33 +267,32 @@ fn ProfileRow(props: ProfileRowProps) -> Element {
                 action,
                 reason,
             );
+            spawn(async move {
+                request.await;
+                pending.set(None);
+            });
         })
     };
-    let on_check = start_operation(OperationKind::Check);
-    let on_sync = start_operation(OperationKind::Sync);
-    let on_validate = start_operation(OperationKind::Validate);
+    let on_sync = start_operation(OperationKind::Sync, "sync", "start_sync_failed");
+    let on_validate = start_operation(OperationKind::Validate, "validate", "start_validate_failed");
 
     let start_game = |kind| {
-        let on_start = props.on_start;
+        let bridge = bridge.clone();
         let id = row.id.clone();
         let feedback = feedback.clone();
-        move |_| on_start.call((id.clone(), kind, feedback.clone()))
+        move |_| spawn_game_start(bridge.clone(), feedback.clone(), id.clone(), kind, starting)
     };
     let on_launch = start_game(GameStartKind::Launch);
     let on_join = start_game(GameStartKind::Join);
 
     let task = row.active;
-    let starting_game = row.launch_loading || row.join_loading;
-    let show_launch =
-        task.is_none() && (row.launch_loading || (row.can_launch && !row.join_loading));
-    let show_join = task.is_none() && (row.join_loading || (row.can_launch && !row.launch_loading));
-    let retry_check = matches!(row.failed_operation, Some((OperationKind::Check, _)));
-    let check_label = if retry_check {
-        t!("retry-check")
-    } else {
-        t!("check-for-updates")
-    };
-    let sync_label = if task.is_none() && !starting_game {
+    let starting_game = starting();
+    let idle = task.is_none() && starting_game.is_none() && pending().is_none();
+    let launching = starting_game == Some(GameStartKind::Launch);
+    let joining = starting_game == Some(GameStartKind::Join);
+    let show_launch = launching || (idle && row.can_launch);
+    let show_join = joining || (idle && row.can_launch);
+    let sync_label = if idle {
         row.sync_action.map(|action| match action {
             ProfilePrimaryAction::Repair => t!("repair"),
             ProfilePrimaryAction::Update => t!("update"),
@@ -349,7 +302,7 @@ fn ProfileRow(props: ProfileRowProps) -> Element {
         None
     };
     let show_sync = sync_label.is_some();
-    let show_fix = task.is_none() && !starting_game && row.needs_fix;
+    let show_fix = idle && row.needs_fix;
 
     let delete_feedback_on_open = delete_feedback.clone();
     rsx! {
@@ -361,7 +314,12 @@ fn ProfileRow(props: ProfileRowProps) -> Element {
                 div { class: "profile-row__identity",
                     span { class: "profile-row__name", title: row.name.clone(), "{row.name}" }
                     if task.is_none() {
-                        if let Some((_, message)) = row.failed_operation.as_ref() {
+                        if row.manual_check_failed {
+                            Notice { tone: NoticeTone::Danger,
+                                span { role: "alert", {t!("profile-check-failed")} }
+                            }
+                        }
+                        if let Some(message) = row.operation_error.as_ref() {
                             Notice { tone: NoticeTone::Danger,
                                 span { role: "alert", "{message}" }
                             }
@@ -379,25 +337,30 @@ fn ProfileRow(props: ProfileRowProps) -> Element {
                         if show_launch {
                             Button {
                                 variant: if show_sync { ButtonVariant::Secondary } else { ButtonVariant::Primary },
-                                loading: row.launch_loading,
+                                loading: launching,
                                 onclick: on_launch,
-                                if row.launch_loading { {t!("launching")} } else { {t!("launch")} }
+                                if launching { {t!("launching")} } else { {t!("launch")} }
                             }
                         }
                         if show_join {
                             Button {
                                 variant: ButtonVariant::Secondary,
-                                disabled: !row.has_join_server,
-                                loading: row.join_loading,
+                                disabled: !row.can_join,
+                                loading: joining,
                                 onclick: on_join,
-                                if row.join_loading { {t!("joining")} } else { {t!("join")} }
+                                if joining { {t!("joining")} } else { {t!("join")} }
                             }
                         }
                     }
                 }
                 if let Some(active) = task.clone() {
                     OperationCancel { active }
-                } else if !starting_game {
+                } else if let Some(operation) = pending() {
+                    Button {
+                        loading: true,
+                        if operation == OperationKind::Validate { {t!("validating-files")} } else { {t!("syncing")} }
+                    }
+                } else if idle {
                     IconButton {
                         id: Some(menu_trigger_id.clone()),
                         icon: BsThreeDots,
@@ -422,10 +385,10 @@ fn ProfileRow(props: ProfileRowProps) -> Element {
                                 variant: ButtonVariant::Ghost,
                                 dismiss_popover: Some(menu_id.clone()),
                                 onclick: on_check,
-                                "{check_label}"
+                                if row.manual_check_failed { {t!("retry-check")} } else { {t!("check-for-updates")} }
                             }
                         }
-                        if destination.is_dir() {
+                        if row.can_open_folder {
                             Button {
                                 variant: ButtonVariant::Ghost,
                                 dismiss_popover: Some(menu_id.clone()),

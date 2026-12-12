@@ -52,7 +52,7 @@ pub async fn cached_request(
     target: &Path,
     repo_url: &str,
     repo_cache_dir: &Path,
-) -> Result<Option<Request>> {
+) -> Result<Option<(Request, swifty_artifacts::RepoSpec)>> {
     let target = target.to_owned();
     let repo_url = repo_url.to_owned();
     let repo_cache_dir = repo_cache_dir.to_owned();
@@ -67,7 +67,8 @@ pub async fn cached_request(
             .into_iter()
             .map(|(name, cached)| (name, cached.manifest))
             .collect::<BTreeMap<_, _>>();
-        Ok(Some(request(&target, &cache.repo, &mods, None)?))
+        let request = request(&target, &cache.repo, &mods, None)?;
+        Ok(Some((request, cache.repo)))
     })
     .await?
 }

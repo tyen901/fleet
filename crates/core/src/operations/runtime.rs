@@ -1,3 +1,4 @@
+use super::reservation::{ProfileMutationGuard, Reservations};
 #[cfg(any(feature = "flux", test))]
 use crate::operations::events::OperationProgressEvent;
 use crate::operations::events::{OperationSessionEvent, OperationSessionEventKind, OperationStage};
@@ -13,7 +14,7 @@ use crate::state::{
 use crate::Core;
 use fleet_domain::health::{CancelResult, OperationKind};
 use fleet_domain::{ApiError, Profile, ProfileId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
@@ -23,21 +24,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct OperationRuntime {
     events_tx: broadcast::Sender<OperationSessionEvent>,
     sessions: Arc<Mutex<HashMap<u64, SessionRecord>>>,
-    active_profiles: Arc<Mutex<HashSet<ProfileId>>>,
-}
-
-pub(crate) struct ProfileMutationGuard {
-    active_profiles: Arc<Mutex<HashSet<ProfileId>>>,
-    profile_id: ProfileId,
-}
-
-impl Drop for ProfileMutationGuard {
-    fn drop(&mut self) {
-        self.active_profiles
-            .lock()
-            .unwrap()
-            .remove(&self.profile_id);
-    }
+    pub(super) profiles: Reservations,
 }
 
 #[derive(Clone)]
@@ -74,7 +61,7 @@ impl OperationRuntime {
         Self {
             events_tx,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            active_profiles: Arc::new(Mutex::new(HashSet::new())),
+            profiles: Reservations::default(),
         }
     }
 
@@ -82,25 +69,7 @@ impl OperationRuntime {
         self.events_tx.subscribe()
     }
 
-    pub(crate) fn reserve_profile_mutation(
-        &self,
-        profile_id: ProfileId,
-    ) -> Result<ProfileMutationGuard, ApiError> {
-        let mut active_profiles = self.active_profiles.lock().unwrap();
-        if !active_profiles.insert(profile_id.clone()) {
-            return Err(ApiError::new(
-                "profile_busy",
-                "profile already has an active operation",
-            ));
-        }
-        drop(active_profiles);
-        Ok(ProfileMutationGuard {
-            active_profiles: self.active_profiles.clone(),
-            profile_id,
-        })
-    }
-
-    pub(crate) fn start(
+    pub(crate) async fn start(
         &self,
         core: Core,
         profile_id: ProfileId,
@@ -114,7 +83,7 @@ impl OperationRuntime {
                 err,
             )
         })?;
-        let reservation = self.reserve_profile_mutation(profile_id.clone())?;
+        let (reservation, _) = self.reserve_for_action(profile_id.clone()).await?;
         let profile = self.load_profile(&core, &profile_id)?;
         let session_id = core.allocate_session_id();
         let cancel = CancellationToken::new();
@@ -136,6 +105,8 @@ impl OperationRuntime {
         let now = fleet_domain::time::now_unix_ms();
         core.update_state(|state| {
             let runtime = ensure_profile_runtime_mut(state, &profile_id, now);
+            runtime.background.invalidate();
+            runtime.background.installed_hint = false;
             runtime.active = Some(ActiveOperationState::new(session_id, operation, now));
             recompute_profile_status(state, &profile_id);
         });
@@ -401,39 +372,6 @@ impl OperationRuntime {
         result
     }
 
-    pub(crate) async fn cancel_update_check(
-        &self,
-        core: &Core,
-        profile_id: &str,
-    ) -> Result<(), ApiError> {
-        let check = self
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|(id, record)| {
-                (record.profile_id == profile_id
-                    && record.operation == OperationKind::Check
-                    && record.terminal_rx.borrow().is_none())
-                .then(|| (*id, record.terminal_rx.clone()))
-            });
-        let Some((session_id, mut terminal_rx)) = check else {
-            return Ok(());
-        };
-        self.cancel(core, session_id);
-        // Keep our own receiver: the UI may consume and remove this session.
-        while terminal_rx.borrow().is_none() {
-            terminal_rx.changed().await.map_err(|error| {
-                ApiError::reported(
-                    "internal",
-                    "Could not finish the operation. Try again.",
-                    error,
-                )
-            })?;
-        }
-        Ok(())
-    }
-
     pub(crate) async fn await_finished(
         &self,
         session_id: u64,
@@ -481,11 +419,7 @@ fn apply_successful_output(
     match output {
         OperationOutput::Check(report) => {
             runtime.repo_check = Some(report.repo.clone());
-            runtime.check = Some(report.local.clone());
-            if report.local.health != fleet_domain::LocalFileHealth::Clean {
-                runtime.validation = None;
-                runtime.materialization = None;
-            }
+            runtime.apply_local_check(&report.local);
         }
         OperationOutput::Validate(report) => {
             runtime.validation = Some(report.clone());
@@ -627,55 +561,17 @@ mod tests {
             .cancel_requested));
     }
 
-    #[test]
-    fn game_start_cancels_check_and_waits_for_workers_even_if_ui_removes_session() {
+    #[tokio::test]
+    async fn cancellation_wins_over_a_completed_validation_before_terminal_publish() {
         let temp = tempfile::tempdir().unwrap();
 
         let core = crate::Core::new_for_test(temp.path()).unwrap();
         let runtime = core.operation_runtime();
-        let reservation = runtime.reserve_profile_mutation("p1".to_string()).unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let (terminal_tx, terminal_rx) = tokio::sync::watch::channel(None);
-        runtime.sessions.lock().unwrap().insert(
-            9,
-            super::SessionRecord {
-                profile_id: "p1".to_string(),
-                operation: fleet_domain::OperationKind::Check,
-                cancel: cancel.clone(),
-                terminal_tx,
-                terminal_rx,
-                seq: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            },
-        );
-        core.update_state(|state| {
-            crate::state::ensure_profile_runtime_mut(state, "p1", 0).active = Some(
-                crate::ActiveOperationState::new(9, fleet_domain::OperationKind::Check, 0),
-            );
-        });
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-            let worker_core = core.clone();
-            let worker_runtime = runtime.clone();
-            let worker = tokio::spawn(async move {
-                cancel.cancelled().await;
-                assert!(worker_runtime.reserve_profile_mutation("p1".to_string()).is_err());
-                worker_runtime.finish(&worker_core, 9,
-                    Err(crate::ApiError::new("canceled", "Canceled")), reservation);
-                worker_runtime.sessions.lock().unwrap().remove(&9);
-            });
-            runtime.cancel_update_check(&core, "p1").await.unwrap();
-            worker.await.unwrap();
-            assert!(runtime.reserve_profile_mutation("p1".to_string()).is_ok());
-            assert!(core.read_state(|state| state.profile_runtime_by_id["p1"].active.is_none()));
-        });
-    }
-
-    #[test]
-    fn cancellation_wins_over_a_completed_validation_before_terminal_publish() {
-        let temp = tempfile::tempdir().unwrap();
-
-        let core = crate::Core::new_for_test(temp.path()).unwrap();
-        let runtime = core.operation_runtime();
-        let reservation = runtime.reserve_profile_mutation("p1".to_string()).unwrap();
+        let reservation = runtime
+            .reserve_for_action("p1".to_string())
+            .await
+            .unwrap()
+            .0;
         let cancel = tokio_util::sync::CancellationToken::new();
         let (terminal_tx, terminal_rx) = tokio::sync::watch::channel(None);
         runtime.sessions.lock().unwrap().insert(
@@ -698,7 +594,7 @@ mod tests {
             runtime.cancel(&core, 9),
             fleet_domain::health::CancelResult::Requested
         );
-        assert!(runtime.reserve_profile_mutation("p1".to_string()).is_err());
+        assert!(runtime.reserve_for_action("p1".to_string()).await.is_err());
         let report = LocalFileReport {
             profile_id: "p1".to_string(),
             verification: VerificationKind::ByteExact,
@@ -716,7 +612,7 @@ mod tests {
                 crate::OperationTerminalStatus::Canceled
             );
         });
-        assert!(runtime.reserve_profile_mutation("p1".to_string()).is_ok());
+        assert!(runtime.reserve_for_action("p1".to_string()).await.is_ok());
     }
 
     #[test]

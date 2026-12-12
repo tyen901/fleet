@@ -204,7 +204,7 @@ pub(crate) fn format_repo_server_label(server: &fleet_core::RepoServer) -> Strin
     }
 }
 
-pub(crate) fn start_profile_operation(
+pub(crate) async fn start_profile_operation(
     bridge: FleetBridge,
     feedback: ActionError,
     profile_id: String,
@@ -212,27 +212,6 @@ pub(crate) fn start_profile_operation(
     action: &'static str,
     error_reason: &'static str,
 ) {
-    spawn(async move {
-        start_profile_operation_request(
-            bridge,
-            feedback,
-            profile_id,
-            operation,
-            action,
-            error_reason,
-        )
-        .await;
-    });
-}
-
-pub(crate) async fn start_profile_operation_request(
-    bridge: FleetBridge,
-    feedback: ActionError,
-    profile_id: String,
-    operation: fleet_core::OperationKind,
-    action: &'static str,
-    error_reason: &'static str,
-) -> bool {
     feedback.clear();
     info!(
         op = "profile_action",
@@ -240,22 +219,14 @@ pub(crate) async fn start_profile_operation_request(
         action = action,
         "profile operation requested"
     );
-    match bridge
-        .core()
-        .start_operation(profile_id.clone(), operation)
-        .await
-    {
+    let core = bridge.core();
+    match core.start_operation(profile_id.clone(), operation).await {
         Ok(session_id) => {
-            let core = bridge.core();
             tokio::spawn(async move {
                 let _ = core.await_finished(session_id).await;
             });
-            true
         }
         Err(err) => {
-            if err.code == "profile_busy" {
-                return false;
-            }
             error!(
                 op = "profile_action",
                 profile_id = %profile_id,
@@ -266,7 +237,6 @@ pub(crate) async fn start_profile_operation_request(
                 "profile operation failed"
             );
             feedback.set(&err);
-            false
         }
     }
 }

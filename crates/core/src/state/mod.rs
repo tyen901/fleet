@@ -24,7 +24,35 @@ pub struct ProfileRuntimeState {
     pub active: Option<ActiveOperationState>,
     pub last_operation: Option<OperationOutcomeState>,
     pub repo_servers: Vec<RepoServer>,
+    pub(crate) background: BackgroundCheck,
     pub status: ProfileStatusState,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackgroundCheck {
+    /// Existing files are a reason to accept a click, never permission to launch.
+    pub installed_hint: bool,
+    #[cfg(feature = "flux")]
+    pub probe: Option<PendingProbe>,
+    pub manual_error: bool,
+}
+
+#[cfg(feature = "flux")]
+#[derive(Clone, Debug)]
+pub(crate) struct PendingProbe {
+    pub id: u64,
+    pub manual: bool,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+impl BackgroundCheck {
+    pub(crate) fn invalidate(&mut self) {
+        #[cfg(feature = "flux")]
+        if let Some(probe) = self.probe.take() {
+            probe.cancel.cancel();
+        }
+        self.manual_error = false;
+    }
 }
 
 impl ProfileRuntimeState {
@@ -38,10 +66,19 @@ impl ProfileRuntimeState {
             active: None,
             last_operation: None,
             repo_servers: Vec::new(),
+            background: BackgroundCheck::default(),
             status: ProfileStatusState::unknown(now_ms),
         };
         state.recompute_status();
         state
+    }
+
+    pub(crate) fn apply_local_check(&mut self, report: &LocalFileReport) {
+        self.check = Some(report.clone());
+        if report.health != LocalFileHealth::Clean {
+            self.validation = None;
+            self.materialization = None;
+        }
     }
 
     pub fn recompute_status(&mut self) {
@@ -166,6 +203,8 @@ pub struct ProfileStatusState {
     pub has_error: bool,
     pub last_check_ms: u64,
     pub can_launch: bool,
+    pub can_join: bool,
+    pub manual_check_failed: bool,
 }
 
 impl ProfileStatusState {
@@ -184,6 +223,8 @@ impl ProfileStatusState {
             has_error: false,
             last_check_ms: now_ms,
             can_launch: false,
+            can_join: false,
+            manual_check_failed: false,
         }
     }
 }
@@ -313,7 +354,9 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         ProfileStatusHeadline::SyncCanceled
     } else if repo_check_failed {
         ProfileStatusHeadline::UpdateCheckFailed
-    } else if matches!(repo_freshness, Some(RepoCheckFreshness::UpdateAvailable)) {
+    } else if local_health == LocalFileHealth::Clean
+        && matches!(repo_freshness, Some(RepoCheckFreshness::UpdateAvailable))
+    {
         ProfileStatusHeadline::UpdateAvailable
     } else {
         match local_health {
@@ -338,8 +381,6 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         ProfilePrimaryAction::None
     } else if invalid_profile {
         ProfilePrimaryAction::FixProfile
-    } else if repo_freshness == Some(RepoCheckFreshness::UpdateAvailable) {
-        ProfilePrimaryAction::Update
     } else if matches!(
         local_health,
         LocalFileHealth::Dirty | LocalFileHealth::Missing | LocalFileHealth::InventoryCorrupt
@@ -359,6 +400,8 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         || canceled_operation == Some(OperationKind::Sync)
     {
         ProfilePrimaryAction::Sync
+    } else if repo_freshness == Some(RepoCheckFreshness::UpdateAvailable) {
+        ProfilePrimaryAction::Update
     } else {
         ProfilePrimaryAction::CheckForUpdates
     };
@@ -371,14 +414,14 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         check_running,
         validate_running,
     };
-    let can_launch = if check_running {
-        !invalid_profile
-    } else {
-        !exclusive_operation_active
-            && failed_operation.is_none()
-            && canceled_operation.is_none()
-            && local_health == LocalFileHealth::Clean
-    };
+    let provisional = local_health == LocalFileHealth::Unknown && runtime.background.installed_hint;
+    let can_launch = !exclusive_operation_active
+        && !invalid_profile
+        && failed_operation.is_none()
+        && canceled_operation.is_none()
+        && (local_health == LocalFileHealth::Clean || provisional);
+    let can_join = can_launch
+        && (provisional || crate::features::arma3::has_join_server(&runtime.repo_servers));
 
     ProfileStatusState {
         headline,
@@ -387,12 +430,15 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         local_health,
         repo_freshness,
         has_error: invalid_profile
+            || runtime.background.manual_error
             || repo_check_failed
             || check_failed
             || validation_failed
             || sync_failed,
         last_check_ms,
         can_launch,
+        can_join,
+        manual_check_failed: runtime.background.manual_error,
     }
 }
 
@@ -551,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn update_available_prioritizes_update_headline_even_with_inventory_drift() {
+    fn missing_files_take_priority_over_a_remote_update() {
         let mut state = AppState::default();
         state.profiles.insert(
             "p1".to_string(),
@@ -580,8 +626,9 @@ mod tests {
         });
 
         let status = derive_profile_status(state.profile_runtime_by_id.get("p1").expect("runtime"));
-        assert_eq!(status.headline, ProfileStatusHeadline::UpdateAvailable);
-        assert_eq!(status.primary_action, ProfilePrimaryAction::Update);
+        assert_eq!(status.headline, ProfileStatusHeadline::NeedsSync);
+        assert_eq!(status.primary_action, ProfilePrimaryAction::Repair);
+        assert!(!status.can_launch);
     }
 
     #[test]
@@ -774,12 +821,12 @@ mod tests {
             },
         );
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.active = Some(super::ActiveOperationState::new(1, OperationKind::Check, 1));
-
-        let status = derive_profile_status(state.profile_runtime_by_id.get("p1").expect("runtime"));
-
-        assert_eq!(status.headline, ProfileStatusHeadline::Checking);
-        assert!(status.can_launch);
+        assert!(!derive_profile_status(runtime).can_launch);
+        runtime.background.installed_hint = true;
+        let status = derive_profile_status(runtime);
+        assert!(status.can_launch && status.can_join);
+        assert!(runtime.active.is_none());
+        assert_eq!(status.local_health, LocalFileHealth::Unknown);
     }
 
     #[test]

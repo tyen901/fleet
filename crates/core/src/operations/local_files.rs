@@ -1,4 +1,4 @@
-use crate::operations::{progress, OperationPublisher};
+use crate::operations::{progress, LocalInspection, OperationPublisher};
 use fleet_domain::health::{LocalFileReport, VerificationKind};
 use fleet_domain::{validated_repo_url, LocalFileHealth, Profile};
 use fleet_flux::InspectionError;
@@ -15,27 +15,25 @@ pub(crate) async fn inspect(
     state_root: &Path,
     cancel: CancellationToken,
     mode: Inspection<'_>,
-) -> Result<LocalFileReport, crate::ApiError> {
+) -> Result<LocalInspection, crate::ApiError> {
     let verification_kind = match mode {
         Inspection::Check => VerificationKind::Fast,
         Inspection::Verify(_) => VerificationKind::ByteExact,
     };
+    let unready = |health| LocalInspection {
+        report: report(profile, verification_kind, health),
+        servers: Vec::new(),
+        mod_names: Vec::new(),
+    };
     let dest = match profile.dest_path() {
         Ok(path) => path,
-        Err(_) => {
-            return Ok(report(
-                profile,
-                verification_kind,
-                LocalFileHealth::InvalidProfile,
-            ))
-        }
+        Err(_) => return Ok(unready(LocalFileHealth::InvalidProfile)),
     };
-    if !dest.is_dir() {
-        return Ok(report(
-            profile,
-            verification_kind,
-            LocalFileHealth::MissingDestination,
-        ));
+    if !tokio::fs::metadata(&dest)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        return Ok(unready(LocalFileHealth::MissingDestination));
     }
     let repo_url = validated_repo_url(&profile.source).map_err(|_| {
         crate::ApiError::new(
@@ -53,12 +51,8 @@ pub(crate) async fn inspect(
                 error,
             )
         })?;
-    let Some(request) = request else {
-        return Ok(report(
-            profile,
-            verification_kind,
-            LocalFileHealth::ExpectedStateUnavailable,
-        ));
+    let Some((request, mut repo)) = request else {
+        return Ok(unready(LocalFileHealth::ExpectedStateUnavailable));
     };
     let result = match mode {
         Inspection::Verify(publisher) => {
@@ -95,7 +89,19 @@ pub(crate) async fn inspect(
             ))
         }
     };
-    Ok(report(profile, verification_kind, health))
+    let servers = std::mem::take(&mut repo.servers)
+        .into_iter()
+        .map(|server| fleet_domain::RepoServer {
+            address: server.address,
+            port: server.port,
+            password: server.password,
+        })
+        .collect();
+    Ok(LocalInspection {
+        report: report(profile, verification_kind, health),
+        servers,
+        mod_names: swifty_repo::collect_enabled_mod_names(repo),
+    })
 }
 
 pub(crate) fn corrupt_inventory(error: InspectionError) -> crate::ApiError {

@@ -57,8 +57,7 @@ pub(crate) fn ProfileOperation(active: ActiveOperationState) -> Element {
                 OperationStage::Sync | OperationStage::Publishing | OperationStage::Finalizing
             )
     });
-    let scanning =
-        stage == OperationStage::VerifyingInventory && active.operation != OperationKind::Check;
+    let scanning = stage == OperationStage::VerifyingInventory;
     let eta = progress
         .usage
         .eta_seconds
@@ -99,7 +98,6 @@ pub(crate) fn ProfileOperation(active: ActiveOperationState) -> Element {
         (t!("syncing"), patch.percent(), lanes)
     } else {
         let label = match (active.operation, stage) {
-            (OperationKind::Check, _) => t!("checking-for-updates"),
             (OperationKind::Validate, _) => t!("validating-files"),
             (_, OperationStage::VerifyingInventory) => t!("scanning-files"),
             (_, OperationStage::Planning) => t!("planning-changes"),
@@ -136,10 +134,7 @@ pub(crate) fn ProfileOperation(active: ActiveOperationState) -> Element {
 
 #[component]
 pub(crate) fn OperationReveal(active: Option<ActiveOperationState>) -> Element {
-    let Some(active) = active.filter(|task| {
-        task.operation != OperationKind::Check
-            || task.progress.active_stage != OperationStage::Finalizing
-    }) else {
+    let Some(active) = active else {
         return rsx! {};
     };
 

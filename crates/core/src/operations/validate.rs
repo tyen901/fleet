@@ -20,4 +20,5 @@ pub(crate) async fn validate(
         local_files::Inspection::Verify(&publisher),
     )
     .await
+    .map(|inspection| inspection.report)
 }

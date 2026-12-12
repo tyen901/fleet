@@ -1,4 +1,5 @@
 mod await_session;
+mod profile_checks;
 mod runtime;
 
 use crate::operations::{OperationRuntime, OperationSessionEvent};
@@ -6,12 +7,14 @@ use crate::state::{ensure_profile_runtime_mut, AppState};
 use crate::storage::ConfigRepo;
 use fleet_domain::health::{CancelResult, OperationKind};
 use fleet_domain::{ApiError, ProfileId};
+use runtime::StartupPolicy;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 
 #[derive(Clone)]
 pub struct Core {
+    policy: StartupPolicy,
     pub(crate) inner: Arc<CoreInner>,
 }
 
@@ -26,7 +29,7 @@ pub(crate) struct CoreInner {
 
 impl Core {
     pub fn spawn_threaded(config_root: Option<std::path::PathBuf>) -> anyhow::Result<Self> {
-        let core = Self::new(config_root)?;
+        let core = Self::new(config_root, StartupPolicy::Desktop)?;
         runtime::spawn_threaded(core.clone());
         Ok(core)
     }
@@ -34,9 +37,13 @@ impl Core {
     pub fn new_in_current_runtime_for_command(
         config_root: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Self> {
-        let core = Self::new(config_root)?;
-        runtime::spawn_in_current(core.clone(), runtime::StartupPolicy::ExplicitCommand);
+        let core = Self::new(config_root, StartupPolicy::ExplicitCommand)?;
+        runtime::spawn_in_current(core.clone());
         Ok(core)
+    }
+
+    pub(crate) fn is_desktop(&self) -> bool {
+        matches!(self.policy, StartupPolicy::Desktop)
     }
 
     pub fn profile_state_root_dir(&self) -> anyhow::Result<std::path::PathBuf> {
@@ -59,13 +66,14 @@ impl Core {
         self.inner.config.clone()
     }
 
-    pub(crate) fn update_state<F>(&self, f: F)
+    pub(crate) fn update_state<F, R>(&self, f: F) -> R
     where
-        F: FnOnce(&mut AppState),
+        F: FnOnce(&mut AppState) -> R,
     {
         let mut guard = self.inner.state.lock().unwrap();
-        f(&mut guard);
+        let result = f(&mut guard);
         publish_state(&mut guard, &self.inner.state_tx);
+        result
     }
 
     pub(crate) fn read_state<F, R>(&self, f: F) -> R
@@ -82,13 +90,14 @@ impl Core {
         publish_state(&mut guard, &self.inner.state_tx);
     }
 
-    fn new(config_root: Option<std::path::PathBuf>) -> anyhow::Result<Self> {
+    fn new(config_root: Option<std::path::PathBuf>, policy: StartupPolicy) -> anyhow::Result<Self> {
         let config = Arc::new(ConfigRepo::new(config_root)?);
         let operations = OperationRuntime::new();
         let (state_tx, _state_rx) = watch::channel(AppState::default());
         let state = Mutex::new(AppState::default());
 
         Ok(Self {
+            policy,
             inner: Arc::new(CoreInner {
                 operations,
                 next_session_id: AtomicU64::new(1),
@@ -102,7 +111,7 @@ impl Core {
 
     #[cfg(test)]
     pub(crate) fn new_for_test(root: &std::path::Path) -> anyhow::Result<Self> {
-        Self::new(Some(root.to_path_buf()))
+        Self::new(Some(root.to_path_buf()), StartupPolicy::Desktop)
     }
 
     pub(crate) fn allocate_session_id(&self) -> u64 {
@@ -117,6 +126,7 @@ impl Core {
         self.ensure_profile_loaded_for_start(&profile_id).await?;
         self.operation_runtime()
             .start(self.clone(), profile_id, operation)
+            .await
     }
 
     pub fn cancel_session(&self, session_id: u64) -> Result<CancelResult, ApiError> {
@@ -152,7 +162,7 @@ impl Core {
 
 pub(crate) fn publish_state(state: &mut AppState, state_tx: &watch::Sender<AppState>) {
     state.version = state.version.wrapping_add(1);
-    let _ = state_tx.send(state.clone());
+    state_tx.send_replace(state.clone());
 }
 
 pub(crate) async fn run_config_blocking<T>(

@@ -253,7 +253,9 @@ impl Core {
         } else {
             Some(
                 self.operation_runtime()
-                    .reserve_profile_mutation(profile.id.clone())?,
+                    .reserve_for_action(profile.id.clone())
+                    .await?
+                    .0,
             )
         };
         let previous = if profile.id.trim().is_empty() {
@@ -295,22 +297,11 @@ impl Core {
             } else {
                 let _ = ensure_profile_runtime_mut(state, &pid, now);
             }
-            set_profile_repo_servers_runtime(state, &pid, Vec::new());
             recompute_profile_status(state, &pid);
         });
-        self.spawn_profile_repo_cache_refresh(saved.id.clone());
         drop(profile_mutation);
-        if path_context_changed {
-            let core = self.clone();
-            let profile_id = saved.id.clone();
-            tokio::spawn(async move {
-                let check = core
-                    .start_operation(profile_id, fleet_domain::health::OperationKind::Check)
-                    .await;
-                if let Ok(session_id) = check {
-                    let _ = core.await_finished(session_id).await;
-                }
-            });
+        if path_context_changed && self.is_desktop() {
+            self.start_profile_checks(&saved.id, true);
         }
         info!(
             op = "profile_save",
@@ -330,7 +321,9 @@ impl Core {
         );
         let _mutation = self
             .operation_runtime()
-            .reserve_profile_mutation(profile_id.clone())?;
+            .reserve_for_action(profile_id.clone())
+            .await?
+            .0;
         let pid = profile_id.clone();
         run_config_blocking(self.config_repo(), move |config| {
             let mut cfg = config.load_profiles()?;
@@ -344,7 +337,9 @@ impl Core {
 
         self.update_state(|state| {
             state.profiles.remove(&profile_id);
-            state.profile_runtime_by_id.remove(&profile_id);
+            if let Some(mut runtime) = state.profile_runtime_by_id.remove(&profile_id) {
+                runtime.background.invalidate();
+            }
         });
         info!(
             op = "profile_delete",
@@ -354,20 +349,6 @@ impl Core {
         );
 
         Ok(())
-    }
-
-    pub(crate) fn spawn_profile_repo_cache_refresh(&self, profile_id: ProfileId) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(err) = core.refresh_profile_repo_cache(profile_id.clone()).await {
-                warn!(
-                    profile_id = %profile_id,
-                    code = %err.code,
-                    message = %err.message,
-                    "failed to refresh profile repo cache state"
-                );
-            }
-        });
     }
 
     pub(crate) async fn refresh_profile_repo_cache(
@@ -395,9 +376,13 @@ impl Core {
         .await?
         .unwrap_or_default();
 
-        let servers_for_state = servers.clone();
         self.update_state(|state| {
-            set_profile_repo_servers_runtime(state, &profile_id, servers_for_state);
+            if state.profiles.get(&profile_id) == Some(&profile) {
+                if let Some(runtime) = state.profile_runtime_by_id.get_mut(&profile_id) {
+                    runtime.repo_servers = servers;
+                    runtime.recompute_status();
+                }
+            }
         });
 
         Ok(())
@@ -451,16 +436,6 @@ pub(crate) async fn load_cached_repo_servers(
         })?
 }
 
-pub(crate) fn set_profile_repo_servers_runtime(
-    state: &mut AppState,
-    profile_id: &str,
-    servers: Vec<RepoServer>,
-) {
-    let now_ms = fleet_domain::time::now_unix_ms();
-    let runtime = ensure_profile_runtime_mut(state, profile_id, now_ms);
-    runtime.repo_servers = servers;
-}
-
 fn swifty_cache_target(
     profile: &Profile,
     state_root: &Path,
@@ -511,7 +486,7 @@ pub fn is_destination_unique(state: &AppState, destination: &str, ignore_id: Opt
     })
 }
 
-fn profile_path_context_changed(previous: Option<&Profile>, next: &Profile) -> bool {
+pub(crate) fn profile_path_context_changed(previous: Option<&Profile>, next: &Profile) -> bool {
     let Some(previous) = previous else {
         return true;
     };
@@ -574,6 +549,9 @@ fn normalize_additional_mod_folders(paths: &[String]) -> Vec<String> {
 
 fn clear_profile_check_state(state: &mut AppState, profile_id: &str, now_ms: u64) {
     let runtime = ensure_profile_runtime_mut(state, profile_id, now_ms);
+    runtime.background.invalidate();
+    runtime.background.installed_hint = false;
+    runtime.repo_servers.clear();
     runtime.repo_check = None;
     runtime.check = None;
     runtime.validation = None;
@@ -764,6 +742,7 @@ mod tests {
                 )),
                 last_operation: None,
                 repo_servers: Vec::new(),
+                background: Default::default(),
                 status: crate::state::ProfileStatusState::unknown(10),
             },
         );
@@ -799,7 +778,8 @@ mod tests {
             });
             let _operation = core
                 .operation_runtime()
-                .reserve_profile_mutation(profile.id.clone())
+                .reserve_for_action(profile.id.clone())
+                .await
                 .expect("reserve active profile");
             let mut renamed = profile.clone();
             renamed.name = "Renamed while syncing".to_string();

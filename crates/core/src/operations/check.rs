@@ -35,6 +35,6 @@ pub(crate) async fn check(
     Ok(CheckReport {
         profile_id: profile.id.clone(),
         repo: repo.ok_or_else(|| crate::ApiError::new("canceled", "Canceled"))?,
-        local: inventory?,
+        local: inventory?.report,
     })
 }

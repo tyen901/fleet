@@ -331,6 +331,8 @@ async function runFlow(client, repo) {
     if (capture) await client.capture(capture);
     await client.clickText('Check for updates', '.profile-actions:popover-open');
   };
+  const checkFailed = (profile) => `[...document.querySelectorAll(${JSON.stringify(profile + ' .profile-row__identity [role="alert"]')})]
+    .some(alert => alert.textContent.includes('Could not check for updates.'))`;
   const validateFromMenu = async (profile) => {
     await openActions(profile);
     await client.clickText('Validate files', '.profile-actions:popover-open');
@@ -349,14 +351,15 @@ async function runFlow(client, repo) {
     throw new Error('Profile title should leave the profile cards open');
   }
   await checkForUpdates(firstProfile, '02k-profiles-check-menu.png');
-  await client.waitFor(`!document.querySelector('.task-progress')`, 'finished first update check');
+  await client.waitFor(checkFailed(firstProfile), 'visible manual check failure');
   if (!(await client.evaluate(noSyncOnCard(firstProfile)))) {
     throw new Error('An unavailable source should not show Sync on the card');
   }
   await validateFromMenu(firstProfile);
   await client.waitFor(`(() => {
-    const notice = document.querySelector('.profile-row:first-child .note--bad');
-    return notice?.querySelector('[role="alert"]')?.textContent.includes('sync source')
+    const notice = [...document.querySelectorAll('.profile-row:first-child .note--bad')]
+      .find(note => note.querySelector('[role="alert"]')?.textContent.includes('sync source'));
+    return notice
       && getComputedStyle(notice).borderTopWidth === '0px'
       && !document.querySelector('.task-progress');
   })()`, 'inline sync error', 20_000);
@@ -756,23 +759,6 @@ async function runFlow(client, repo) {
     })()`, 'visible progress frame', 2_000);
   };
 
-  await checkForUpdates(secondProfile);
-  await client.waitFor(`(() => {
-    const row = document.querySelector('.profile-row:nth-child(2)');
-    const fill = row.querySelector('.task-progress .task-progress__bar[aria-label="Checking for updates"] .task-progress__indeterminate');
-    const lanes = row.querySelectorAll('.task-progress__lane');
-    const laneHeight = Number.parseFloat(getComputedStyle(row).getPropertyValue('--task-progress-lane-height'));
-    return fill && getComputedStyle(fill).animationName === 'task-progress-indeterminate'
-      && lanes.length === 1 && lanes[0].getBoundingClientRect().height === laneHeight
-      && !row.querySelector('.btn__spinner, .profile-row__buttons');
-  })()`, 'indeterminate profile check');
-  await waitForProgressFrame(secondProfile);
-  await client.capture('02d-profiles-checking.png');
-  await finishOperation(`document.querySelector('.profile-row:nth-child(2) [popovertarget]')`);
-  if (await client.evaluate(`document.querySelector('.profile-row:nth-child(2) .operation-reveal')`)) {
-    throw new Error('Progress should be removed when the check completes');
-  }
-  await client.capture('02o-profiles-check-complete.png');
   await validateFromMenu(secondProfile);
   await client.waitFor(`(() => {
     const row = document.querySelector('.profile-row:nth-child(2)');
@@ -849,11 +835,18 @@ async function runFlow(client, repo) {
   await client.capture('02j-profiles-download-patch.png');
   repo.releaseDownload();
   await client.waitFor(`!document.querySelector('.task-progress')`, 'fixture download complete', 20_000);
-  await client.waitFor(`(() => {
-    const [launch, join] = document.querySelectorAll('.profile-row:nth-child(2) .profile-row__buttons button');
-    return launch?.textContent.trim() === 'Launch' && !launch.disabled
-      && join?.textContent.trim() === 'Join' && join.disabled;
-  })()`, 'ready profile with Join disabled until a server is available', 20_000);
+  const playActions = (labels, hasServer = true) => `(() => {
+    const row = document.querySelector('${secondProfile}');
+    const buttons = [...row.querySelectorAll('.profile-row__buttons button')];
+    return !row.querySelector('.task-progress, .operation-reveal, .btn__spinner')
+      && row.querySelector('[popovertarget]')
+      && buttons.map(button => button.textContent.trim()).join(',') === ${JSON.stringify(labels)}
+      && buttons.every(button => button.getClientRects().length
+        && button.disabled === (button.textContent.trim() === 'Join' && ${!hasServer}));
+  })()`;
+  const ready = playActions('Launch,Join');
+  const updateAvailable = playActions('Update,Launch,Join');
+  await client.waitFor(playActions('Launch,Join', false), 'ready profile with Join disabled until a server is available', 20_000);
   if (!(await client.evaluate(noSyncOnCard(secondProfile)))) {
     throw new Error('An up-to-date profile should not show Sync on its card');
   }
@@ -881,18 +874,38 @@ async function runFlow(client, repo) {
     throw new Error('Repair should restore the missing file');
   }
 
-  repo.serveManifest([{ name: 'Test server', address: '127.0.0.1', port: 2302, password: '', battleEye: false }]);
+  const installedServers = [{ name: 'Test server', address: '127.0.0.1', port: 2302, password: '', battleEye: false }];
+  repo.serveManifest(installedServers);
   await checkForUpdates(secondProfile);
-  await client.waitFor(`${primaryAction} === 'Update'`, 'update offered for a newer repository revision', 20_000);
+  await client.waitFor(playActions('Update,Launch,Join', false), 'Update with Join disabled for the installed serverless pack', 20_000);
   await client.capture('02h-profiles-update.png');
   await client.clickText('Update', secondProfile);
-  await client.waitFor(`(() => {
-    const buttons = [...document.querySelectorAll('.profile-row:nth-child(2) .profile-row__buttons button')];
-    return !document.querySelector('.task-progress')
-      && buttons.map(button => button.textContent.trim()).join(',') === 'Launch,Join'
-      && buttons.every(button => !button.disabled);
-  })()`, 'ready profile with a server', 20_000);
+  await client.waitFor(ready, 'ready profile with a server', 20_000);
   await client.capture('02i-profiles-launch-join.png');
+
+  // Hold the real HTTP request so a fast response cannot mask temporarily hidden buttons.
+  repo.holdManifest();
+  await checkForUpdates(secondProfile);
+  await repo.waitForManifestRequest();
+  if (!(await client.evaluate(ready))) {
+    throw new Error('Launch, Join and profile actions must remain available during a check');
+  }
+  await client.capture('02d-profiles-checking.png');
+  repo.serveManifest([]);
+  await client.waitFor(updateAvailable, 'Update alongside Launch and Join for the installed server');
+  await client.capture('02o-profiles-check-complete.png');
+
+  repo.holdManifest();
+  await checkForUpdates(secondProfile);
+  await repo.waitForManifestRequest();
+  await finishOperation(checkFailed(secondProfile));
+  if (!(await client.evaluate(updateAvailable))) {
+    throw new Error('A failed recheck must preserve the confirmed Update and game actions');
+  }
+  repo.serveManifest(installedServers);
+  await openActions(secondProfile);
+  await client.clickText('Retry check', '.profile-actions:popover-open');
+  await client.waitFor(`${ready} && !${checkFailed(secondProfile)}`, 'successful retry clears the error and obsolete Update');
 
   for (let remaining = 2; remaining > 0; remaining--) {
     await openActions();
@@ -911,7 +924,10 @@ async function runFlow(client, repo) {
   if (!(await client.evaluate(noSyncOnCard(firstProfile)))) {
     throw new Error('A new profile should only offer file validation in the menu');
   }
-  await client.waitFor(`document.querySelector('.profile-row [popovertarget]')`, 'new profile check finished');
+  await client.waitFor(`document.querySelector('.profile-row [popovertarget]')`, 'new profile actions available');
+  if (await client.evaluate(`document.querySelector('.profile-row__buttons, .profile-row .task-progress') !== null`)) {
+    throw new Error('A new profile without installed content must not show game actions or check progress');
+  }
   await openActions();
   await client.clickText('Edit profile', '.profile-actions:popover-open');
   await client.waitFor(`[...document.querySelectorAll('.form-field .field__input')].some(input => input.value === ${JSON.stringify(installFolder)})`, 'saved custom mod install folder');
@@ -931,6 +947,8 @@ async function runFlow(client, repo) {
 
 await ensureCdpPortAvailable();
 const heldResponses = new Set();
+const pendingManifests = () => [...heldResponses].filter(response =>
+  response.req.url === '/repo.json' && !response.writableEnded && !response.destroyed);
 const heldDownloads = new Set();
 const fixtureSizeMiB = 2;
 const fixtureBytes = Buffer.alloc(fixtureSizeMiB * 1024 * 1024, 'fleet dummy file\n');
@@ -1038,7 +1056,20 @@ try {
     testSource: `http://${cdpHost}:${slowRepo.address().port}/test/repo.json`,
     invalidManifestSource: `http://${cdpHost}:${slowRepo.address().port}/invalid/repo.json`,
     failPendingRequests() {
-      for (const response of heldResponses) response.writeHead(404).end();
+      for (const response of heldResponses) {
+        if (!response.writableEnded && !response.destroyed) response.writeHead(404).end();
+      }
+    },
+    holdManifest() {
+      repoManifest = undefined;
+    },
+    async waitForManifestRequest() {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (pendingManifests().length) return;
+        await delay(50);
+      }
+      throw new Error('Fleet did not request the repository manifest');
     },
     serveManifest(servers) {
       repoManifest = JSON.stringify({
@@ -1048,6 +1079,9 @@ try {
         optionalMods: [],
         servers,
       });
+      for (const response of pendingManifests()) {
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end(repoManifest);
+      }
     },
     startDownload() {
       downloadStarted = true;
