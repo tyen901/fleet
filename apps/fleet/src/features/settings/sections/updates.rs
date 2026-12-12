@@ -1,8 +1,9 @@
 use crate::style::{
-    Button, ButtonVariant, FieldRow, FieldRowInline, FieldRowMeta, Notice, NoticeTone, Section,
-    SectionHeader,
+    Button, ButtonVariant, FieldRow, FieldRowInline, FieldRowMeta, Notice, NoticeTone,
+    ProgressLane, Section, SectionHeader, TaskProgress,
 };
 use dioxus::prelude::*;
+use dioxus_i18n::t;
 
 use crate::stores::update_store::AppUpdateStatus;
 
@@ -22,29 +23,26 @@ where
         &status,
         AppUpdateStatus::Checking | AppUpdateStatus::Downloading
     );
-    let check_loading = matches!(&status, AppUpdateStatus::Checking);
-    let apply_loading = matches!(&status, AppUpdateStatus::Downloading);
-    let check_label = if check_loading {
-        "Checking..."
-    } else {
-        "Check now"
+    let task = match &status {
+        AppUpdateStatus::Checking => Some(t!("checking-for-app-update")),
+        AppUpdateStatus::Downloading => Some(t!("downloading-app-update")),
+        _ => None,
     };
 
     rsx! {
         Section {
-            SectionHeader { title: "Updates".to_string() }
+            SectionHeader { title: t!("updates") }
             FieldRow {
-                        FieldRowMeta { title: "Fleet version".to_string() }
+                        FieldRowMeta { title: t!("fleet-version") }
                         FieldRowInline {
                             div { class: "field-row__control-main settings-version",
                                 span { class: "mono", "{installed_version()}" }
                             }
                             Button {
                                 variant: ButtonVariant::Secondary,
-                                loading: check_loading,
                                 disabled: controls_locked || !update_checks_enabled,
                                 onclick: move |_| on_check_updates(),
-                                "{check_label}"
+                                {t!("check-now")}
                             }
                             if matches!(
                                 &status,
@@ -52,29 +50,29 @@ where
                             ) {
                                 Button {
                                     variant: ButtonVariant::Primary,
-                                    loading: apply_loading,
                                     disabled: controls_locked,
                                     onclick: move |_| on_apply_update(),
-                                    if apply_loading { "Downloading..." } else { "Apply update" }
+                                    {t!("apply-update")}
                                 }
                             }
                         }
             }
 
+            if let Some(label) = task {
+                TaskProgress { label, lanes: vec![ProgressLane::default()] }
+            }
+
             match &status {
                         AppUpdateStatus::UpToDate => rsx! {
-                            Notice { tone: NoticeTone::Success, "Fleet is up to date." }
+                            Notice { tone: NoticeTone::Success, {t!("fleet-up-to-date")} }
                         },
                         AppUpdateStatus::UpdateAvailable { version } => rsx! {
                             Notice {
-                                div {
-                                    "Update available: "
-                                    span { class: "mono", "{version}" }
-                                }
+                                {t!("update-available", version: version.as_str())}
                             }
                         },
-                        AppUpdateStatus::Error(msg) => rsx! {
-                            Notice { tone: NoticeTone::Danger, "{msg}" }
+                        AppUpdateStatus::Error(error) => rsx! {
+                            Notice { tone: NoticeTone::Danger, "{error.message}" }
                         },
                         _ => rsx! {},
             }

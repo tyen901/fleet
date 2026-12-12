@@ -1,54 +1,25 @@
+use crate::operations::{progress, OperationPublisher};
 use fleet_domain::health::{LocalFileReport, VerificationKind};
-use fleet_domain::{observation_db_path, validated_repo_url, LocalFileHealth, Profile};
-use fleet_inventory::FleetInventory;
+use fleet_domain::{validated_repo_url, LocalFileHealth, Profile};
+use fleet_flux::InspectionError;
 use std::path::Path;
-use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-enum ReadKind {
-    Check {
-        work: fleet_flux::WorkProgressObserver,
-    },
-    Validate {
-        work: fleet_flux::WorkProgressObserver,
-    },
+pub(crate) enum Inspection<'a> {
+    Check,
+    Verify(&'a OperationPublisher),
 }
 
-impl ReadKind {
-    fn evidence(&self) -> VerificationKind {
-        match self {
-            Self::Check { .. } => VerificationKind::Fast,
-            Self::Validate { .. } => VerificationKind::ByteExact,
-        }
-    }
-}
-
-pub(crate) async fn check(
+pub(crate) async fn inspect(
     profile: &Profile,
     state_root: &Path,
     cancel: CancellationToken,
-    work: fleet_flux::WorkProgressObserver,
+    mode: Inspection<'_>,
 ) -> Result<LocalFileReport, crate::ApiError> {
-    check_or_validate(profile, state_root, cancel, ReadKind::Check { work }).await
-}
-
-pub(crate) async fn validate(
-    profile: &Profile,
-    state_root: &Path,
-    cancel: CancellationToken,
-
-    work: fleet_flux::WorkProgressObserver,
-) -> Result<LocalFileReport, crate::ApiError> {
-    check_or_validate(profile, state_root, cancel, ReadKind::Validate { work }).await
-}
-
-async fn check_or_validate(
-    profile: &Profile,
-    state_root: &Path,
-    cancel: CancellationToken,
-    read_kind: ReadKind,
-) -> Result<LocalFileReport, crate::ApiError> {
-    let verification_kind = read_kind.evidence();
+    let verification_kind = match mode {
+        Inspection::Check => VerificationKind::Fast,
+        Inspection::Verify(_) => VerificationKind::ByteExact,
+    };
     let dest = match profile.dest_path() {
         Ok(path) => path,
         Err(_) => {
@@ -66,84 +37,73 @@ async fn check_or_validate(
             LocalFileHealth::MissingDestination,
         ));
     }
-    let repo_url = validated_repo_url(&profile.source)
-        .map_err(|_| crate::ApiError::new("invalid_profile", "profile source is not valid"))?;
+    let repo_url = validated_repo_url(&profile.source).map_err(|_| {
+        crate::ApiError::new(
+            "invalid_profile",
+            "Enter a valid repository URL in profile settings.",
+        )
+    })?;
     let repo_cache = fleet_domain::repo_cache_dir(state_root, &profile.id);
-    let inventory_db = observation_db_path(&dest);
-    let Some(input) = fleet_flux::load_cached_swifty_materialization_input(repo_url, &repo_cache)
-        .map_err(|error| crate::ApiError::new("repo_cache", error.to_string()))?
-    else {
+    let request = fleet_flux::cached_request(&dest, repo_url, &repo_cache)
+        .await
+        .map_err(|error| {
+            crate::ApiError::reported(
+                "repo_cache",
+                "Could not read repository data. Run Sync to download it again.",
+                error,
+            )
+        })?;
+    let Some(request) = request else {
         return Ok(report(
             profile,
             verification_kind,
             LocalFileHealth::ExpectedStateUnavailable,
         ));
     };
-    if !inventory_db.is_file() && matches!(read_kind, ReadKind::Check { .. }) {
-        return Ok(report(
-            profile,
-            verification_kind,
-            LocalFileHealth::InventoryUnavailable,
-        ));
-    }
-    let inventory =
-        match FleetInventory::open(&inventory_db, &dest, fleet_flux::swifty_profile_id()) {
-            Ok(inventory) => Arc::new(inventory),
-            Err(
-                fleet_inventory::InventoryError::Incompatible
-                | fleet_inventory::InventoryError::CorruptDatabase,
-            ) => {
-                return Ok(report(
-                    profile,
-                    verification_kind,
-                    LocalFileHealth::InventoryUnavailable,
-                ))
-            }
-            Err(error) => return Err(crate::ApiError::new("inventory", error.to_string())),
-        };
-    if cancel.is_cancelled() {
-        return Err(crate::ApiError::new("canceled", "canceled"));
-    }
-
-    let matches = match read_kind {
-        ReadKind::Check { work } => {
-            fleet_flux::check_target(&dest, inventory, input, cancel.clone(), work)
-                .await
-                .map_err(|error| operation_error("local_check", &cancel, error))?
+    let result = match mode {
+        Inspection::Verify(publisher) => {
+            progress::scanning(publisher, |bytes| {
+                fleet_flux::verify(request, cancel, bytes)
+            })
+            .await
         }
-        ReadKind::Validate { work } => {
-            let catalog = inventory.clone();
-            let manifest = input.manifest().clone();
-            tokio::task::spawn_blocking(move || catalog.register_manifest(&manifest))
-                .await
-                .map_err(|error| crate::ApiError::new("inventory", error.to_string()))?
-                .map_err(|error| crate::ApiError::new("inventory", error.to_string()))?;
-            fleet_flux::verify_manifest(&dest, inventory, input, cancel.clone(), work)
-                .await
-                .map_err(|error| operation_error("inventory_validation", &cancel, error))?
+        Inspection::Check => fleet_flux::check(request, cancel).await,
+    };
+    let health = match result {
+        Ok(true) => LocalFileHealth::Clean,
+        Ok(false) => LocalFileHealth::Dirty,
+        Err(InspectionError::Operation(flux::Error::Cancelled)) => {
+            return Err(crate::ApiError::new("canceled", "Canceled"))
+        }
+        Err(InspectionError::InventoryMissing) => LocalFileHealth::InventoryUnavailable,
+        Err(InspectionError::InventoryCorrupt(_)) if matches!(mode, Inspection::Check) => {
+            LocalFileHealth::InventoryCorrupt
+        }
+        Err(error @ InspectionError::InventoryCorrupt(_)) => return Err(corrupt_inventory(error)),
+        Err(error @ InspectionError::Inventory(_)) => {
+            return Err(crate::ApiError::reported(
+                "local_check",
+                "Could not open the local inventory. Check whether another operation is using it.",
+                error,
+            ))
+        }
+        Err(error) => {
+            return Err(crate::ApiError::reported(
+                "local_check",
+                "Could not check local files. Check folder permissions and try again.",
+                error,
+            ))
         }
     };
-    Ok(report(
-        profile,
-        verification_kind,
-        if matches {
-            LocalFileHealth::Clean
-        } else {
-            LocalFileHealth::Dirty
-        },
-    ))
+    Ok(report(profile, verification_kind, health))
 }
 
-fn operation_error(
-    code: &str,
-    cancel: &CancellationToken,
-    error: anyhow::Error,
-) -> crate::ApiError {
-    if cancel.is_cancelled() || fleet_flux::is_cancellation(&error) {
-        crate::ApiError::new("canceled", "canceled")
-    } else {
-        crate::ApiError::new(code, format!("File check failed: {error:#}"))
-    }
+pub(crate) fn corrupt_inventory(error: InspectionError) -> crate::ApiError {
+    crate::ApiError::reported(
+        super::INVENTORY_CORRUPT,
+        "The local inventory is damaged. Run Repair or the sync command to rebuild it from local files.",
+        error,
+    )
 }
 
 pub(crate) fn report(

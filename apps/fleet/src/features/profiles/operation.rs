@@ -1,24 +1,12 @@
 use crate::services::bridge::FleetBridge;
-use crate::style::{Button, ButtonVariant, ProgressBar};
+use crate::style::{Button, ButtonVariant, ProgressLane, ProgressTone, TaskProgress};
 use dioxus::prelude::*;
+use dioxus_i18n::t;
 use fleet_core::{
     ActiveOperationState, OperationKind, OperationStage, ProgressTrack, ProgressTrackKind,
 };
+use fleet_domain::utils::{format_byte_totals, format_bytes};
 
-fn rate(bytes: u64) -> String {
-    format!("{}/s", fleet_domain::utils::format_bytes(bytes))
-}
-fn eta(seconds: Option<u64>) -> String {
-    seconds
-        .map(|seconds| {
-            format!(
-                "Estimated {:02}:{:02} remaining",
-                seconds / 60,
-                seconds % 60
-            )
-        })
-        .unwrap_or_else(|| "Estimated — remaining".to_string())
-}
 #[component]
 pub(crate) fn OperationCancel(active: ActiveOperationState) -> Element {
     let bridge = use_context::<FleetBridge>();
@@ -29,125 +17,136 @@ pub(crate) fn OperationCancel(active: ActiveOperationState) -> Element {
             variant: ButtonVariant::Secondary,
             disabled: stopping || finishing,
             onclick: move |_| { let _ = bridge.core().cancel_session(active.session_id); },
-            if stopping { "Stopping" } else if finishing { "Finishing" } else { "Cancel" }
-        }
-    }
-}
-#[component]
-fn UsageMetric(label: String, bytes_per_sec: u64, disk: bool) -> Element {
-    let value = rate(bytes_per_sec);
-    let animated = bytes_per_sec > 0;
-    rsx! {
-        div { class: "operation-usage",
-            span { class: "operation-usage__label", "{label}" }
-            span { class: "operation-usage__value", "{value}" }
-            svg {
-                class: if disk { "operation-usage__icon operation-usage__icon--disk" } else { "operation-usage__icon" },
-                view_box: "0 0 24 24", fill: "none", stroke: "currentColor",
-                stroke_width: "1.6", stroke_linecap: "round", stroke_linejoin: "round",
-                "aria-hidden": "true",
-                if disk {
-                    rect { x: "4", y: "5", width: "16", height: "14", rx: "3" }
-                    path { d: "M4 14h16" }
-                    circle { class: if animated { "usage-blink" } else { "" }, cx: "16", cy: "17", r: "1" }
-                } else {
-                    path { class: if animated { "usage-pulse" } else { "" }, d: "M5 18V12" }
-                    path { class: if animated { "usage-pulse usage-pulse--second" } else { "" }, d: "M12 18V5" }
-                    path { class: if animated { "usage-pulse usage-pulse--third" } else { "" }, d: "M19 18V9" }
-                }
-            }
-        }
-    }
-}
-#[component]
-fn WorkBar(label: String, track: Option<ProgressTrack>, download: bool, frozen: bool) -> Element {
-    let percent = track.as_ref().and_then(ProgressTrack::percent);
-    let value = if download {
-        fleet_domain::utils::format_bytes(track.as_ref().map_or(0, |track| track.done))
-    } else {
-        percent
-            .map(|p| format!("{p}%"))
-            .unwrap_or_else(|| "—".to_string())
-    };
-    rsx! {
-        div { class: if download { "operation-work" } else { "operation-work operation-work--patch" },
-            div { class: "operation-work__heading",
-                span { "{label}" }
-                span { class: if download { "operation-work__value operation-work__value--download" } else { "operation-work__value" },
-                    span { "{value}" }
-                    if download {
-                        svg { width: "15", height: "15", view_box: "0 0 16 16", fill: "none", stroke: "currentColor", stroke_width: "2", "aria-hidden": "true",
-                            path { d: "M8 1v9m-4-4 4 4 4-4M2 11v3h12v-3" }
-                        }
-                    }
-                }
-            }
-            ProgressBar { percent, indeterminate: percent.is_none(), frozen, label, value_text: value }
-        }
-    }
-}
-#[component]
-pub(crate) fn ProfileOperation(active: ActiveOperationState) -> Element {
-    let progress = &active.progress;
-    let frozen = active.cancel_requested || progress.active_stage == OperationStage::Finalizing;
-    let track = |kind| {
-        progress
-            .tracks
-            .iter()
-            .find(|track| track.kind == kind)
-            .cloned()
-    };
-    let syncing = active.operation == OperationKind::Sync;
-    let patching = syncing && track(ProgressTrackKind::Patch).is_some();
-    rsx! {
-        section { class: "profile-operation", aria_label: "Profile operation",
-            div { class: "operation-usages",
-                if patching {
-                    UsageMetric { label: "Network", bytes_per_sec: progress.usage.network_bytes_per_sec, disk: false }
-                }
-                UsageMetric { label: "Disk usage", bytes_per_sec: progress.usage.disk_bytes_per_sec, disk: true }
-            }
-            if patching {
-                WorkBar { label: "Downloading data", track: track(ProgressTrackKind::Download), download: true, frozen }
-            }
-            WorkBar {
-                label: if patching { "Patching files" } else if syncing { "Scanning files" } else { "Validating files" },
-                track: track(if patching { ProgressTrackKind::Patch } else { ProgressTrackKind::LocalCheck }),
-                download: false,
-                frozen,
-            }
-            span { class: "profile-operation__eta",
-                if active.cancel_requested { "Stopping" }
-                else if progress.active_stage == OperationStage::Finalizing { "Finishing" }
-                else { "{eta(progress.usage.eta_seconds)}" }
-            }
+            if stopping { {t!("stopping")} } else if finishing { {t!("finishing")} } else { {t!("cancel")} }
         }
     }
 }
 
+fn measured_lane(
+    track: &ProgressTrack,
+    label: String,
+    bytes_per_sec: Option<u64>,
+    tone: ProgressTone,
+) -> ProgressLane {
+    let amount = if let Some(total) = track.total {
+        let (done, total) = format_byte_totals(track.done, total);
+        t!("operation-byte-progress", done: done, total: total)
+    } else {
+        format_bytes(track.done)
+    };
+    let rate = bytes_per_sec.map(|bytes| t!("bytes-per-second", bytes: format_bytes(bytes)));
+    ProgressLane {
+        label: Some(label),
+        percent: track.percent(),
+        amount: Some(amount),
+        rate,
+        tone,
+    }
+}
+
+#[component]
+pub(crate) fn ProfileOperation(active: ActiveOperationState) -> Element {
+    let progress = &active.progress;
+    let stage = progress.active_stage;
+    let frozen = active.cancel_requested || stage == OperationStage::Finalizing;
+    let track = |kind| progress.tracks.iter().find(|track| track.kind == kind);
+    let patch = track(ProgressTrackKind::Patch).filter(|_| {
+        active.operation == OperationKind::Sync
+            && matches!(
+                stage,
+                OperationStage::Sync | OperationStage::Publishing | OperationStage::Finalizing
+            )
+    });
+    let scanning =
+        stage == OperationStage::VerifyingInventory && active.operation != OperationKind::Check;
+    let eta = progress
+        .usage
+        .eta_seconds
+        .filter(|_| (patch.is_some() || scanning) && !frozen)
+        .map(|seconds| {
+            let minutes = seconds / 60;
+            let seconds = seconds % 60;
+            let time = if minutes < 60 {
+                format!("{minutes}:{seconds:02}")
+            } else {
+                format!("{}:{:02}:{seconds:02}", minutes / 60, minutes % 60)
+            };
+            t!("time-remaining", time: time)
+        });
+
+    let (label, percent, lanes) = if let Some(patch) = patch {
+        let transfer_active = stage == OperationStage::Sync;
+        let mut lanes = Vec::with_capacity(2);
+        if let Some(download) = track(ProgressTrackKind::Download) {
+            let speed = if download.total.is_some_and(|total| download.done >= total) {
+                0
+            } else {
+                progress.usage.network_bytes_per_sec
+            };
+            lanes.push(measured_lane(
+                download,
+                t!("download-rate"),
+                transfer_active.then_some(speed),
+                ProgressTone::Transfer,
+            ));
+        }
+        lanes.push(measured_lane(
+            patch,
+            t!("patch-rate"),
+            transfer_active.then_some(progress.usage.disk_bytes_per_sec),
+            ProgressTone::Work,
+        ));
+        (t!("syncing"), patch.percent(), lanes)
+    } else {
+        let label = match (active.operation, stage) {
+            (OperationKind::Check, _) => t!("checking-for-updates"),
+            (OperationKind::Validate, _) => t!("validating-files"),
+            (_, OperationStage::VerifyingInventory) => t!("scanning-files"),
+            (_, OperationStage::Planning) => t!("planning-changes"),
+            (_, OperationStage::Finalizing) => t!("finishing"),
+            _ => t!("syncing"),
+        };
+        let lane = if !scanning {
+            ProgressLane::default()
+        } else if let Some(scan) = track(ProgressTrackKind::LocalCheck) {
+            let speed = progress.usage.disk_bytes_per_sec;
+            measured_lane(
+                scan,
+                t!("scan-read"),
+                (speed > 0).then_some(speed),
+                ProgressTone::Work,
+            )
+        } else {
+            let amount = track(ProgressTrackKind::DiscoveredFiles)
+                .zip(track(ProgressTrackKind::DiscoveredBytes))
+                .map(|(files, bytes)| {
+                    t!("scan-discovery-amount", files: files.done, bytes: format_bytes(bytes.done))
+                });
+            ProgressLane {
+                label: Some(t!("scan-finding-files")),
+                amount,
+                ..Default::default()
+            }
+        };
+        (label, lane.percent, vec![lane])
+    };
+
+    rsx! { TaskProgress { label, percent, eta, frozen, lanes } }
+}
+
 #[component]
 pub(crate) fn OperationReveal(active: Option<ActiveOperationState>) -> Element {
-    let visible = active.is_some();
-    let mut retained = use_signal(|| active.clone());
-    let mut generation = use_signal(|| 0_u64);
-    use_effect(use_reactive!(|(active,)| {
-        let next = *generation.peek() + 1;
-        generation.set(next);
-        if active.is_some() {
-            retained.set(active);
-        } else {
-            spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(320)).await;
-                if *generation.peek() == next {
-                    retained.set(None);
-                }
-            });
-        }
-    }));
+    let Some(active) = active.filter(|task| {
+        task.operation != OperationKind::Check
+            || task.progress.active_stage != OperationStage::Finalizing
+    }) else {
+        return rsx! {};
+    };
+
     rsx! {
-        div {class:if visible {"operation-reveal operation-reveal--task"}else{"operation-reveal operation-reveal--task operation-reveal--closed"},
-            div {class:"operation-reveal__inner",
-                if let Some(active)=retained.read().clone() {ProfileOperation {active}}
+        div { class: "operation-reveal",
+            div { class: "operation-reveal__inner",
+                ProfileOperation { active }
             }
         }
     }

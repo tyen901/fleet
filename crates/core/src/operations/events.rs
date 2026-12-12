@@ -26,7 +26,9 @@ pub enum OperationStage {
     Validating,
     LoadingExpectedState,
     VerifyingInventory,
+    Planning,
     Sync,
+    Publishing,
     Finalizing,
 }
 
@@ -43,6 +45,8 @@ impl OperationStage {
             Self::Validating => "Checking profile",
             Self::LoadingExpectedState => "Preparing",
             Self::VerifyingInventory => "Checking local files",
+            Self::Planning => "Planning changes",
+            Self::Publishing => "Publishing files",
             Self::Sync => "Patching",
             Self::Finalizing => "Finishing up",
         }
@@ -52,8 +56,11 @@ impl OperationStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProgressTrackKind {
     LocalCheck,
+    DiscoveredFiles,
+    DiscoveredBytes,
     Patch,
     Download,
+    PublishedFiles,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +68,7 @@ pub struct ProgressTrack {
     pub kind: ProgressTrackKind,
     pub done: u64,
     pub total: Option<u64>,
+    pub total_is_estimate: bool,
 }
 
 impl ProgressTrack {
@@ -78,8 +86,11 @@ impl ProgressTrackKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::LocalCheck => "Local check",
+            Self::DiscoveredFiles => "Files found",
+            Self::DiscoveredBytes => "Data found",
             Self::Patch => "Patch",
             Self::Download => "Download",
+            Self::PublishedFiles => "Published",
         }
     }
 }
