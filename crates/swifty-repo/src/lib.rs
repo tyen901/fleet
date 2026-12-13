@@ -168,10 +168,26 @@ fn mod_srf_url(repo_json_url: &str, mod_name: &str) -> Result<String> {
 }
 
 #[derive(Debug)]
-pub struct RepoSyncResult {
-    pub repo: swifty_artifacts::RepoSpec,
-    pub mods: BTreeMap<String, swifty_artifacts::SrfMod>,
-    pub revision: Option<String>,
+pub struct PendingRepo {
+    cache: RepoCacheBlob,
+    changed: bool,
+}
+
+impl PendingRepo {
+    pub fn cache(&self) -> &RepoCacheBlob {
+        &self.cache
+    }
+
+    /// Publish repository metadata only once its files and inventory are ready.
+    pub async fn commit(self, store: &dyn RepoCacheStore) -> Result<RepoCacheBlob> {
+        if self.changed {
+            store
+                .save_repo_cache(&self.cache.repo_url, &self.cache)
+                .await
+                .context("save installed repository")?;
+        }
+        Ok(self.cache)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,11 +238,11 @@ pub fn collect_enabled_mod_names(repo: &swifty_artifacts::RepoSpec) -> Vec<Strin
     names
 }
 
-pub async fn sync_repo_metadata(
+pub async fn fetch_repo_metadata(
     repo_url: &str,
     store: &dyn RepoCacheStore,
     downloads: &DownloadService,
-) -> Result<RepoSyncResult> {
+) -> Result<PendingRepo> {
     debug!(repo_url, "swifty sync start");
 
     // Step A: load cache (optional)
@@ -341,14 +357,6 @@ pub async fn sync_repo_metadata(
         cache.mods.remove(&k);
     }
 
-    let mut output_mods: BTreeMap<String, swifty_artifacts::SrfMod> = BTreeMap::new();
-
-    // Fill output_mods with reused ones
-    for (name, existing) in &cache.mods {
-        if remote_mods.contains_key(name) {
-            output_mods.insert(name.clone(), existing.manifest.clone());
-        }
-    }
     debug!(
         repo_url,
         fetch_count = mods_to_fetch.len(),
@@ -404,27 +412,16 @@ pub async fn sync_repo_metadata(
                         parsed,
                         &remote_mods,
                         &mut cache,
-                        &mut output_mods,
                     )?;
                 }
             }
         }
     }
 
-    // Step F: update repo in cache and persist
-    if cache_dirty {
-        cache.repo = remote_repo.clone();
-        store
-            .save_repo_cache(&cache.repo_url, &cache)
-            .await
-            .context("save cache")?;
-    }
-
-    let revision = repo_blob_revision(&cache);
-    Ok(RepoSyncResult {
-        repo: remote_repo,
-        mods: output_mods,
-        revision,
+    cache.repo = remote_repo;
+    Ok(PendingRepo {
+        cache,
+        changed: cache_dirty,
     })
 }
 
@@ -432,7 +429,6 @@ fn cache_parsed_mod_srf(
     (expected_name, bytes_len, parsed): (String, usize, swifty_artifacts::SrfMod),
     remote_mods: &BTreeMap<String, &swifty_artifacts::RepoMod>,
     cache: &mut RepoCacheBlob,
-    output_mods: &mut BTreeMap<String, swifty_artifacts::SrfMod>,
 ) -> Result<()> {
     debug!(
         mod_name = parsed.name.as_str(),
@@ -452,13 +448,12 @@ fn cache_parsed_mod_srf(
         anyhow::bail!("checksum mismatch for mod {name}");
     }
     cache.mods.insert(
-        name.clone(),
+        name,
         CachedModSrf {
             checksum: expected_checksum,
-            manifest: parsed.clone(),
+            manifest: parsed,
         },
     );
-    output_mods.insert(name, parsed);
     Ok(())
 }
 
@@ -811,6 +806,17 @@ mod tests {
         (format!("http://{addr}/repo.json"), task)
     }
 
+    async fn sync_repo_metadata(
+        repo_url: &str,
+        store: &dyn RepoCacheStore,
+        downloads: &DownloadService,
+    ) -> Result<RepoCacheBlob> {
+        fetch_repo_metadata(repo_url, store, downloads)
+            .await?
+            .commit(store)
+            .await
+    }
+
     #[tokio::test]
     async fn fresh_response_without_validators_discards_cached_http_hints() {
         let repo = empty_repo_spec("current");
@@ -861,7 +867,10 @@ mod tests {
             .await
             .expect("sync metadata");
 
-        assert_eq!(result.revision.as_deref(), Some(checksum.as_str()));
+        assert_eq!(
+            repo_blob_revision(&result).as_deref(),
+            Some(checksum.as_str())
+        );
         assert_eq!(store.save_calls(), 0);
         server.abort();
     }
@@ -884,10 +893,23 @@ mod tests {
             BTreeMap::new(),
         ));
 
-        let result = sync_repo_metadata(&repo_url, &store, &DownloadService::new_default())
+        let pending = fetch_repo_metadata(&repo_url, &store, &DownloadService::new_default())
             .await
             .expect("sync metadata");
 
+        assert_eq!(pending.cache().repo.checksum, new_repo.checksum);
+        assert_eq!(store.save_calls(), 0);
+        assert_ne!(
+            store
+                .load_repo_cache(&repo_url)
+                .await
+                .unwrap()
+                .unwrap()
+                .repo
+                .checksum,
+            new_repo.checksum
+        );
+        let result = pending.commit(&store).await.unwrap();
         assert_eq!(result.repo.checksum, new_repo.checksum);
         assert_eq!(store.save_calls(), 1);
         server.abort();

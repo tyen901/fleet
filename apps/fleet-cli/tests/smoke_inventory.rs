@@ -400,6 +400,48 @@ fn run_local_swifty_repo_sync_flow(profile_id: &str) {
 }
 
 #[test]
+fn failed_update_keeps_the_installed_revision_and_reuses_published_files() {
+    let server = ExampleSwiftyRepoServer::start_interrupted_update().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let target = root.path().join("target");
+    let bin = bin_path();
+    run_cmd(
+        &bin,
+        &[
+            "profile",
+            "add",
+            "retry",
+            "Retry",
+            "--source",
+            &server.repo_url(),
+            "--dest",
+            target.to_str().unwrap(),
+        ],
+        &config,
+    );
+    let sync = &["sync", "retry", "--no-progress"];
+    run_cmd(&bin, sync, &config);
+    let cache = fleet_domain::repo_cache_dir(&config.join("profile_state"), "retry");
+    let initial = snapshot_files(&cache);
+    let retained = server.retain_then_fail_update(&target);
+    assert!(run_cmd_expect_failure(&bin, sync, &config).contains("sync_failed"));
+    assert_eq!(fs::read(&retained).unwrap(), b"first");
+    assert_eq!(snapshot_files(&cache), initial);
+    assert!(run_cmd(&bin, &["check", "retry"], &config).contains("freshness: UpdateAvailable"));
+    server.publish_latest();
+    run_cmd(&bin, sync, &config);
+    assert_eq!(server.payload_gets(), 0);
+    assert_eq!(
+        fs::read(target.join(server.example_file_target_path())).unwrap(),
+        b"first"
+    );
+    assert_eq!(fs::read(retained).unwrap(), b"first");
+    let final_check = run_cmd(&bin, &["check", "retry"], &config);
+    assert!(final_check.contains("freshness: UpToDate") && final_check.contains("health: Clean"));
+}
+
+#[test]
 fn user_story_sync_installs_repairs_and_updates_only_managed_files() {
     run_local_swifty_repo_sync_flow("smoke-test-remote");
 }

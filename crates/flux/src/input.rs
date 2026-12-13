@@ -11,6 +11,7 @@ use fleet_download::DownloadService;
 use flux::{Goal, Key, ProtectedNames, Range, Recipe, Request, Source};
 use object_store::path::Path as ObjectPath;
 use relative_path::{Component, RelativePath};
+use swifty_repo::{CachedModSrf, PendingRepo, RepoCacheStore};
 use tracing::{debug, error};
 
 pub(super) const FLEET_DIRECTORY: &str = ".fleet";
@@ -18,34 +19,35 @@ pub(super) const FLEET_DIRECTORY: &str = ".fleet";
 pub async fn load_request(
     target: &Path,
     repo_url: &str,
-    repo_cache_dir: &Path,
+    store: &dyn RepoCacheStore,
     downloads: &DownloadService,
-) -> Result<(Request, Option<String>)> {
-    let store = swifty_repo::FsRepoCacheStore::new(repo_cache_dir.to_path_buf());
+) -> Result<(Request, PendingRepo)> {
     let started_at = Instant::now();
-    let swifty_repo::RepoSyncResult {
-        repo,
-        mods,
-        revision,
-        ..
-    } = swifty_repo::sync_repo_metadata(repo_url, &store, downloads)
+    let pending = swifty_repo::fetch_repo_metadata(repo_url, store, downloads)
         .await
         .with_context(|| format!("sync swifty repo metadata {repo_url}"))?;
+    let cache = pending.cache();
     debug!(
         elapsed_ms = started_at.elapsed().as_millis(),
-        mods = mods.len(),
-        required = repo.required_mods.len(),
-        optional = repo.optional_mods.len(),
+        mods = cache.mods.len(),
+        required = cache.repo.required_mods.len(),
+        optional = cache.repo.optional_mods.len(),
         "synced swifty repo metadata"
     );
     let target = target.to_owned();
     let repo_url = repo_url.to_owned();
-    let request = tokio::task::spawn_blocking(move || {
-        request(&target, &repo, &mods, Some(Repository::new(&repo_url)?))
+    tokio::task::spawn_blocking(move || {
+        let cache = pending.cache();
+        let request = request(
+            &target,
+            &cache.repo,
+            &cache.mods,
+            Some(Repository::new(&repo_url)?),
+        )
+        .context("convert Swifty manifest to a Flux request")?;
+        Ok((request, pending))
     })
     .await?
-    .context("convert Swifty manifest to a Flux request")?;
-    Ok((request, revision))
 }
 
 pub async fn cached_request(
@@ -62,12 +64,7 @@ pub async fn cached_request(
         else {
             return Ok(None);
         };
-        let mods = cache
-            .mods
-            .into_iter()
-            .map(|(name, cached)| (name, cached.manifest))
-            .collect::<BTreeMap<_, _>>();
-        let request = request(&target, &cache.repo, &mods, None)?;
+        let request = request(&target, &cache.repo, &cache.mods, None)?;
         Ok(Some((request, cache.repo)))
     })
     .await?
@@ -76,13 +73,16 @@ pub async fn cached_request(
 fn request(
     target: &Path,
     repo: &swifty_artifacts::RepoSpec,
-    mods: &BTreeMap<String, swifty_artifacts::SrfMod>,
+    mods: &BTreeMap<String, CachedModSrf>,
     mut repository: Option<Repository>,
 ) -> Result<Request> {
     let mut files = Vec::new();
     for entry in swifty_repo::enabled_mods(repo) {
         let name = &entry.mod_name;
-        let Some(mod_m) = mods.get(&name.to_ascii_lowercase()) else {
+        let Some(mod_m) = mods
+            .get(&name.to_ascii_lowercase())
+            .map(|cached| &cached.manifest)
+        else {
             error!(mod_name = name.as_str(), "missing mod manifest in cache");
             anyhow::bail!("missing mod manifest for {name}");
         };
@@ -169,7 +169,7 @@ fn normalize_swifty_file_rel_path(mod_name: &str, raw_path: &str) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::request;
+    use super::{request, CachedModSrf};
     use std::collections::BTreeMap;
 
     #[test]
@@ -211,8 +211,8 @@ mod tests {
         }
     }
 
-    fn mod_manifest(name: &str, checksum: swifty_artifacts::Md5Digest) -> swifty_artifacts::SrfMod {
-        swifty_artifacts::SrfMod {
+    fn mod_manifest(name: &str, checksum: swifty_artifacts::Md5Digest) -> CachedModSrf {
+        let manifest = swifty_artifacts::SrfMod {
             name: name.to_string(),
             checksum: swifty_artifacts::Md5Digest::default(),
             files: vec![swifty_artifacts::SrfFile {
@@ -227,6 +227,10 @@ mod tests {
                     5,
                 )],
             }],
+        };
+        CachedModSrf {
+            checksum: manifest.checksum,
+            manifest,
         }
     }
 

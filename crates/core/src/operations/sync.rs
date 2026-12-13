@@ -26,15 +26,16 @@ pub(crate) async fn sync(
             "Enter a valid repository URL in profile settings.",
         )
     })?;
-    let repo_cache = fleet_domain::repo_cache_dir(state_root, &profile.id);
+    let store =
+        swifty_repo::FsRepoCacheStore::new(fleet_domain::repo_cache_dir(state_root, &profile.id));
 
     publisher.stage(OperationStage::LoadingExpectedState);
     let downloads = fleet_download::DownloadService::new_default();
-    let (request, revision) = tokio::select! {
+    let (request, pending) = tokio::select! {
         result = fleet_flux::load_request(
             &dest,
             repo_url,
-            &repo_cache,
+            &store,
             &downloads,
         ) => result.map_err(|error| crate::ApiError::reported("sync_failed", "Couldn't load the sync source.", error))?,
         () = cancel.cancelled() => return Err(crate::ApiError::new("canceled", "Canceled")),
@@ -67,6 +68,17 @@ pub(crate) async fn sync(
         VerificationKind::Fast
     };
     publisher.stage(OperationStage::Finalizing);
+    if cancel.is_cancelled() {
+        return Err(crate::ApiError::new("canceled", "Canceled"));
+    }
+    let installed = pending.commit(&store).await.map_err(|error| {
+        crate::ApiError::reported(
+            "sync_failed",
+            "Couldn't save the installed repository data. Try Sync again.",
+            error,
+        )
+    })?;
+    let revision = swifty_repo::repo_blob_revision(&installed);
     Ok(SyncReport {
         profile_id: profile.id.clone(),
         repo: RepoCheckReport {

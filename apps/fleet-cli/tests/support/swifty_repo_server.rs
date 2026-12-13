@@ -3,9 +3,9 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const EXAMPLE_MOD_NAME: &str = "@Fleet-Example";
 const DISABLED_MOD_NAME: &str = "@disabled";
@@ -21,13 +21,15 @@ pub fn initial_file() -> &'static [u8] {
 const EXAMPLE_MOD_MD5: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const UPDATED_FILE_BYTES: &[u8] = b"fleet updated file\n";
 const UPDATED_MOD_MD5: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const RETAINED_FILE_REL: &str = "addons/retained.txt";
 
 pub struct ExampleSwiftyRepoServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     revision: Arc<AtomicUsize>,
     repo_available: Arc<AtomicBool>,
-    repos: Arc<[ExampleSwiftyRepo; 2]>,
+    repos: Arc<[ExampleSwiftyRepo]>,
+    fail_payload_after: Arc<Mutex<Option<PathBuf>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -37,12 +39,7 @@ impl ExampleSwiftyRepoServer {
     }
 
     pub fn start_with_files(extra_files: &[(&str, &'static [u8])]) -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let revision = Arc::new(AtomicUsize::new(0));
-        let repo_available = Arc::new(AtomicBool::new(true));
-        let repos = Arc::new([
+        Self::start_with_revisions(vec![
             ExampleSwiftyRepo::new(
                 "0000000000000000000000000000000000000000",
                 EXAMPLE_MOD_MD5,
@@ -55,13 +52,42 @@ impl ExampleSwiftyRepoServer {
                 UPDATED_FILE_BYTES,
                 &[],
             ),
-        ]);
+        ])
+    }
+
+    pub fn start_interrupted_update() -> std::io::Result<Self> {
+        let retained = [(RETAINED_FILE_REL, b"first".as_slice())];
+        Self::start_with_revisions(vec![
+            ExampleSwiftyRepo::new("a", EXAMPLE_MOD_MD5, b"first", &[]),
+            ExampleSwiftyRepo::new("b", UPDATED_MOD_MD5, b"second", &retained),
+            ExampleSwiftyRepo::new("c", "cccccccccccccccccccccccccccccccc", b"first", &retained),
+        ])
+    }
+
+    fn start_with_revisions(repos: Vec<ExampleSwiftyRepo>) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let revision = Arc::new(AtomicUsize::new(0));
+        let repo_available = Arc::new(AtomicBool::new(true));
+        let repos: Arc<[_]> = repos.into();
+        let fail_payload_after = Arc::new(Mutex::new(None));
         let handle = {
             let stop = Arc::clone(&stop);
             let revision = Arc::clone(&revision);
             let repo_available = Arc::clone(&repo_available);
             let repos = repos.clone();
-            thread::spawn(move || serve(listener, repos, revision, repo_available, stop))
+            let fail_payload_after = fail_payload_after.clone();
+            thread::spawn(move || {
+                serve(
+                    listener,
+                    repos,
+                    revision,
+                    repo_available,
+                    stop,
+                    fail_payload_after,
+                )
+            })
         };
 
         Ok(Self {
@@ -70,6 +96,7 @@ impl ExampleSwiftyRepoServer {
             revision,
             repo_available,
             repos,
+            fail_payload_after,
             handle: Some(handle),
         })
     }
@@ -109,6 +136,18 @@ impl ExampleSwiftyRepoServer {
 
     pub fn publish_update(&self) {
         self.revision.store(1, Ordering::Release);
+    }
+
+    pub fn retain_then_fail_update(&self, target: &std::path::Path) -> PathBuf {
+        let published = target.join(EXAMPLE_MOD_NAME).join(RETAINED_FILE_REL);
+        *self.fail_payload_after.lock().unwrap() = Some(published.clone());
+        self.publish_update();
+        published
+    }
+
+    pub fn publish_latest(&self) {
+        *self.fail_payload_after.lock().unwrap() = None;
+        self.revision.store(self.repos.len() - 1, Ordering::Release);
     }
 
     pub fn set_repo_available(&self, available: bool) {
@@ -286,10 +325,11 @@ impl<'a> HttpRequest<'a> {
 
 fn serve(
     listener: TcpListener,
-    repos: Arc<[ExampleSwiftyRepo; 2]>,
+    repos: Arc<[ExampleSwiftyRepo]>,
     revision: Arc<AtomicUsize>,
     repo_available: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    fail_payload_after: Arc<Mutex<Option<PathBuf>>>,
 ) {
     for stream in listener.incoming() {
         if stop.load(Ordering::Relaxed) {
@@ -308,7 +348,21 @@ fn serve(
 
         let request = String::from_utf8_lossy(&request[..bytes_read]);
         let selected = revision.load(Ordering::Acquire).min(repos.len() - 1);
-        let response = repos[selected].response(&request, repo_available.load(Ordering::Acquire));
+        let failure_path = fail_payload_after.lock().unwrap().clone();
+        let partial_update = HttpRequest::parse(&request);
+        let response = match failure_path {
+            Some(path)
+                if partial_update.method == "GET"
+                    && partial_update.path == format!("/{EXAMPLE_MOD_NAME}/addons/hello.txt") =>
+            {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !path.is_file() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                http_response("404 Not Found", "text/plain", vec![], None, false)
+            }
+            _ => repos[selected].response(&request, repo_available.load(Ordering::Acquire)),
+        };
         let _ = stream.write_all(&response);
         let _ = stream.flush();
     }
