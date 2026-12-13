@@ -5,6 +5,7 @@ use crate::operations::events::{OperationSessionEvent, OperationSessionEventKind
 use crate::operations::OperationOutput;
 #[cfg(feature = "flux")]
 use crate::operations::{check, sync, validate};
+use crate::operations::{CompletedOperation, LocalInspection};
 #[cfg(any(feature = "flux", test))]
 use crate::state::{apply_operation_progress, apply_operation_stage};
 use crate::state::{
@@ -127,38 +128,37 @@ impl OperationRuntime {
             let mut out = match operation {
                 #[cfg(feature = "flux")]
                 OperationKind::Check => {
-                    check::check(&profile, &state_root, publisher.clone(), cancel.clone())
-                        .await
-                        .map(OperationOutput::Check)
+                    check::check(&profile, &state_root, publisher.clone(), cancel.clone()).await
                 }
                 #[cfg(feature = "flux")]
                 OperationKind::Validate => {
                     validate::validate(&profile, &state_root, publisher.clone(), cancel.clone())
                         .await
-                        .map(OperationOutput::Validate)
                 }
                 #[cfg(feature = "flux")]
-                OperationKind::Sync => sync::sync(
-                    &profile,
-                    &state_root,
-                    publisher.clone(),
-                    cancel.clone(),
-                    fleet_flux::InventoryPolicy::RebuildCorrupt,
-                )
-                .await
-                .map(OperationOutput::Sync),
+                OperationKind::Sync => {
+                    sync::sync(
+                        &profile,
+                        &state_root,
+                        publisher.clone(),
+                        cancel.clone(),
+                        fleet_flux::InventoryPolicy::RebuildCorrupt,
+                    )
+                    .await
+                }
                 #[cfg(not(feature = "flux"))]
                 _ => Err(crate::operations::backend_unavailable()),
             };
             // Validation installs missing content and repairs mismatches in the same session and reservation.
             // Cancellation and backend errors remain terminal, never trigger a repair.
-            let validation_needs_sync = matches!(&out, Ok(OperationOutput::Validate(report)) if matches!(
-                report.health,
-                fleet_domain::LocalFileHealth::Dirty
-                    | fleet_domain::LocalFileHealth::Missing
-                    | fleet_domain::LocalFileHealth::MissingDestination
-                    | fleet_domain::LocalFileHealth::ExpectedStateUnavailable
-            ));
+            let validation_needs_sync = operation == OperationKind::Validate
+                && matches!(&out, Ok(completed) if matches!(
+                    completed.local.report.health,
+                    fleet_domain::LocalFileHealth::Dirty
+                        | fleet_domain::LocalFileHealth::Missing
+                        | fleet_domain::LocalFileHealth::MissingDestination
+                        | fleet_domain::LocalFileHealth::ExpectedStateUnavailable
+                ));
             if validation_needs_sync && !cancel.is_cancelled() {
                 let mut transitioned = false;
                 core.update_state(|state| {
@@ -203,22 +203,12 @@ impl OperationRuntime {
                         cancel.clone(),
                         fleet_flux::InventoryPolicy::Preserve,
                     )
-                    .await
-                    .map(OperationOutput::Sync);
+                    .await;
                 }
                 #[cfg(not(feature = "flux"))]
                 {
                     let _ = publisher;
                     out = Err(crate::operations::backend_unavailable());
-                }
-            }
-            if matches!(
-                &out,
-                Ok(OperationOutput::Check(_) | OperationOutput::Sync(_))
-            ) {
-                // Publish cached server availability before the row offers Join.
-                if let Err(error) = core.refresh_profile_repo_cache(profile.id.clone()).await {
-                    tracing::debug!(profile_id = %profile.id, code = %error.code, "profile server refresh failed");
                 }
             }
             rt.finish(&core, session_id, out, reservation);
@@ -254,7 +244,7 @@ impl OperationRuntime {
         &self,
         core: &Core,
         session_id: u64,
-        out: Result<OperationOutput, ApiError>,
+        out: Result<CompletedOperation, ApiError>,
         reservation: ProfileMutationGuard,
     ) {
         let mut reservation = Some(reservation);
@@ -269,14 +259,23 @@ impl OperationRuntime {
             if record.cancel.is_cancelled() {
                 out = Err(ApiError::new("canceled", "Canceled"));
             }
-            if let Some(runtime) = state.profile_runtime_by_id.get_mut(&record.profile_id) {
+            if let Some(runtime) = state
+                .profile_runtime_by_id
+                .get_mut(&record.profile_id)
+                .filter(|runtime| {
+                    runtime
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.session_id == session_id)
+                })
+            {
                 let (status, error) = match &out {
                     Ok(output) => {
                         apply_successful_output(runtime, output);
                         (OperationTerminalStatus::Succeeded, None)
                     }
                     Err(error) => {
-                        invalidate_local_state_after_incomplete_operation(runtime);
+                        invalidate_local_state_after_incomplete_operation(runtime, error);
                         if error.code == "canceled" {
                             (OperationTerminalStatus::Canceled, None)
                         } else {
@@ -296,32 +295,33 @@ impl OperationRuntime {
             recompute_profile_status(state, &record.profile_id);
             drop(reservation.take());
         });
-        let (terminal, event) = match out {
-            Ok(output) => (
-                OperationTerminal {
-                    output: Some(output.clone()),
-                    error: None,
-                    canceled: false,
-                },
-                OperationSessionEventKind::Finished { output },
-            ),
-            Err(error) if error.code == "canceled" => (
-                OperationTerminal {
-                    output: None,
-                    error: None,
-                    canceled: true,
-                },
-                OperationSessionEventKind::Canceled,
-            ),
-            Err(error) => (
-                OperationTerminal {
-                    output: None,
-                    error: Some(error.clone()),
-                    canceled: false,
-                },
-                OperationSessionEventKind::Failed { error },
-            ),
-        };
+        let (terminal, event) =
+            match out.map(|completed| completed_output(record.operation, completed)) {
+                Ok(output) => (
+                    OperationTerminal {
+                        output: Some(output.clone()),
+                        error: None,
+                        canceled: false,
+                    },
+                    OperationSessionEventKind::Finished { output },
+                ),
+                Err(error) if error.code == "canceled" => (
+                    OperationTerminal {
+                        output: None,
+                        error: None,
+                        canceled: true,
+                    },
+                    OperationSessionEventKind::Canceled,
+                ),
+                Err(error) => (
+                    OperationTerminal {
+                        output: None,
+                        error: Some(error.clone()),
+                        canceled: false,
+                    },
+                    OperationSessionEventKind::Failed { error },
+                ),
+            };
         let _ = record.terminal_tx.send(Some(terminal));
         self.emit_terminal_event(&record, session_id, event);
     }
@@ -414,34 +414,54 @@ impl OperationRuntime {
 
 fn apply_successful_output(
     runtime: &mut crate::state::ProfileRuntimeState,
-    output: &OperationOutput,
+    completed: &CompletedOperation,
 ) {
-    match output {
-        OperationOutput::Check(report) => {
-            runtime.repo_check = Some(report.repo.clone());
-            runtime.apply_local_check(&report.local);
+    runtime.apply_local(completed.local.clone());
+    if let Some(report) = &completed.repo {
+        runtime.background.manual_error =
+            report.freshness == fleet_domain::health::RepoCheckFreshness::Error;
+        if !runtime.background.manual_error {
+            runtime.remote_check = Some(report.clone());
         }
-        OperationOutput::Validate(report) => {
-            runtime.validation = Some(report.clone());
-            if report.health != fleet_domain::LocalFileHealth::Clean {
-                runtime.materialization = None;
-            }
-        }
-        OperationOutput::Sync(report) => {
-            runtime.repo_check = Some(report.repo.clone());
-            runtime.check = None;
-            runtime.validation = None;
-            runtime.materialization = Some(report.local.clone());
-        }
+    }
+}
+
+fn completed_output(operation: OperationKind, done: CompletedOperation) -> OperationOutput {
+    let local = done.local.report;
+    match operation {
+        OperationKind::Check => OperationOutput::Check(fleet_domain::health::CheckReport {
+            profile_id: local.profile_id.clone(),
+            repo: done.repo.expect("Check returns repository freshness"),
+            local,
+        }),
+        OperationKind::Validate => OperationOutput::Validate(local),
+        OperationKind::Sync => OperationOutput::Sync(fleet_domain::health::SyncReport {
+            profile_id: local.profile_id.clone(),
+            repo: done.repo.expect("Sync records installed revision"),
+            local,
+        }),
     }
 }
 
 fn invalidate_local_state_after_incomplete_operation(
     runtime: &mut crate::state::ProfileRuntimeState,
+    error: &ApiError,
 ) {
-    runtime.check = None;
-    runtime.validation = None;
-    runtime.materialization = None;
+    use fleet_domain::LocalFileHealth;
+    let health = match error.code.as_str() {
+        super::INVENTORY_CORRUPT => LocalFileHealth::InventoryCorrupt,
+        "invalid_profile" => LocalFileHealth::InvalidProfile,
+        _ => LocalFileHealth::Unknown,
+    };
+    let local = runtime.local.get_or_insert_with(|| {
+        Arc::new(LocalInspection::new(fleet_domain::LocalFileReport {
+            profile_id: runtime.profile_id.clone(),
+            verification: fleet_domain::VerificationKind::Fast,
+            health: LocalFileHealth::Unknown,
+            checked_at_unix_ms: 0,
+        }))
+    });
+    Arc::make_mut(local).report.health = health;
 }
 
 impl OperationPublisher {
@@ -501,11 +521,9 @@ impl OperationPublisher {
 #[cfg(test)]
 mod tests {
     use super::{apply_successful_output, invalidate_local_state_after_incomplete_operation};
-    use crate::operations::OperationOutput;
+    use crate::operations::{CompletedOperation, LocalInspection};
     use crate::state::ProfileRuntimeState;
-    use fleet_domain::health::{
-        CheckReport, LocalFileReport, RepoCheckFreshness, RepoCheckReport, VerificationKind,
-    };
+    use fleet_domain::health::{LocalFileReport, VerificationKind};
     use fleet_domain::LocalFileHealth;
 
     #[cfg(feature = "flux")]
@@ -601,12 +619,23 @@ mod tests {
             health: LocalFileHealth::Dirty,
             checked_at_unix_ms: 1,
         };
-        runtime.finish(&core, 9, Ok(OperationOutput::Validate(report)), reservation);
+        runtime.finish(
+            &core,
+            9,
+            Ok(CompletedOperation {
+                local: LocalInspection::new(report),
+                repo: None,
+            }),
+            reservation,
+        );
         assert!(terminal_rx.borrow().as_ref().unwrap().canceled);
         core.read_state(|state| {
             let runtime = &state.profile_runtime_by_id["p1"];
             assert!(runtime.active.is_none());
-            assert!(runtime.validation.is_none());
+            assert_eq!(
+                runtime.local.as_ref().unwrap().report.health,
+                LocalFileHealth::Unknown
+            );
             assert_eq!(
                 runtime.last_operation.as_ref().unwrap().status,
                 crate::OperationTerminalStatus::Canceled
@@ -692,99 +721,44 @@ mod tests {
         }
     }
 
-    fn repo_report() -> RepoCheckReport {
-        RepoCheckReport {
-            profile_id: "profile".to_string(),
-            local_revision: Some("revision".to_string()),
-            remote_revision: Some("revision".to_string()),
-            freshness: RepoCheckFreshness::UpToDate,
-            checked_at_unix_ms: 1,
-        }
-    }
-
     #[test]
-    fn user_story_incomplete_sync_invalidates_all_local_clean_evidence() {
-        let mut runtime = ProfileRuntimeState::new("profile".to_string(), 0);
-        runtime.materialization = Some(local_report(
+    fn failed_sync_invalidates_local_health_and_keeps_the_applied_revision() {
+        let mut runtime = ProfileRuntimeState::new("profile".into(), 0);
+        let mut installed = LocalInspection::new(local_report(
             VerificationKind::Materialized,
             LocalFileHealth::Clean,
         ));
-        runtime.validation = Some(local_report(
-            VerificationKind::ByteExact,
-            LocalFileHealth::Clean,
-        ));
-
-        invalidate_local_state_after_incomplete_operation(&mut runtime);
-
-        assert!(runtime.check.is_none());
-        assert!(runtime.validation.is_none());
-        assert!(runtime.materialization.is_none());
-    }
-
-    #[test]
-    fn user_story_clean_fast_check_preserves_current_byte_validation() {
-        let mut runtime = ProfileRuntimeState::new("profile".to_string(), 0);
-        runtime.validation = Some(local_report(
-            VerificationKind::ByteExact,
-            LocalFileHealth::Clean,
-        ));
-        let check = OperationOutput::Check(CheckReport {
-            profile_id: "profile".to_string(),
-            repo: repo_report(),
-            local: local_report(VerificationKind::Fast, LocalFileHealth::Clean),
-        });
-
-        apply_successful_output(&mut runtime, &check);
-
-        assert_eq!(
-            runtime.check.as_ref().map(|report| report.verification),
-            Some(VerificationKind::Fast)
+        installed.applied_revision = Some("installed".into());
+        runtime.apply_local(installed);
+        invalidate_local_state_after_incomplete_operation(
+            &mut runtime,
+            &fleet_domain::ApiError::new("sync_failed", "Interrupted patch"),
         );
+        assert_eq!(runtime.applied_revision(), Some("installed"));
         assert_eq!(
-            runtime
-                .validation
-                .as_ref()
-                .map(|report| report.verification),
-            Some(VerificationKind::ByteExact)
+            runtime.local.unwrap().report.health,
+            LocalFileHealth::Unknown
         );
     }
 
     #[test]
-    fn user_story_dirty_fast_check_invalidates_prior_byte_validation() {
-        let mut runtime = ProfileRuntimeState::new("profile".to_string(), 0);
-        runtime.validation = Some(local_report(
-            VerificationKind::ByteExact,
-            LocalFileHealth::Clean,
-        ));
-        let check = OperationOutput::Check(CheckReport {
-            profile_id: "profile".to_string(),
-            repo: repo_report(),
-            local: local_report(VerificationKind::Fast, LocalFileHealth::Dirty),
-        });
-
-        apply_successful_output(&mut runtime, &check);
-
-        assert!(runtime.validation.is_none());
-        assert!(runtime.materialization.is_none());
-    }
-
-    #[test]
-    fn user_story_failed_read_invalidates_all_prior_local_evidence() {
-        let mut runtime = ProfileRuntimeState::new("profile".to_string(), 0);
-        runtime.check = Some(local_report(VerificationKind::Fast, LocalFileHealth::Clean));
-        runtime.validation = Some(local_report(
-            VerificationKind::ByteExact,
-            LocalFileHealth::Clean,
-        ));
-        runtime.materialization = Some(local_report(
-            VerificationKind::Materialized,
-            LocalFileHealth::Clean,
-        ));
-
-        invalidate_local_state_after_incomplete_operation(&mut runtime);
-
-        assert!(runtime.check.is_none());
-        assert!(runtime.validation.is_none());
-        assert!(runtime.materialization.is_none());
+    fn current_result_replaces_previous_assessment_even_with_an_earlier_timestamp() {
+        let mut runtime = ProfileRuntimeState::new("profile".into(), 0);
+        let mut prior = local_report(VerificationKind::ByteExact, LocalFileHealth::Clean);
+        prior.checked_at_unix_ms = 9000;
+        runtime.apply_local(LocalInspection::new(prior));
+        apply_successful_output(
+            &mut runtime,
+            &CompletedOperation {
+                local: LocalInspection::new(local_report(
+                    VerificationKind::Fast,
+                    LocalFileHealth::Dirty,
+                )),
+                repo: None,
+            },
+        );
+        let local = runtime.local.unwrap();
+        assert_eq!(local.report.health, LocalFileHealth::Dirty);
+        assert_eq!(local.report.verification, VerificationKind::Fast);
     }
 }

@@ -34,11 +34,11 @@ impl Core {
         Ok(core)
     }
 
-    pub fn new_in_current_runtime_for_command(
+    pub async fn new_in_current_runtime_for_command(
         config_root: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Self> {
         let core = Self::new(config_root, StartupPolicy::ExplicitCommand)?;
-        runtime::spawn_in_current(core.clone());
+        core.replace_state(runtime::initial_state(&core).await);
         Ok(core)
     }
 

@@ -41,7 +41,8 @@ fn ProfileEditor(profile: fleet_core::Profile) -> Element {
     let runtime = snapshot.profile_runtime_by_id.get(&profile.id);
     let operation_active = runtime.is_some_and(|runtime| runtime.active.is_some());
     let repo_servers = runtime
-        .map(|runtime| runtime.repo_servers.as_slice())
+        .and_then(|runtime| runtime.local.as_ref())
+        .map(|local| local.servers.as_slice())
         .unwrap_or_default();
     let default_args = default_arma3_args(&snapshot.settings);
     let mut name = use_signal(|| profile.name.clone());

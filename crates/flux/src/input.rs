@@ -50,24 +50,8 @@ pub async fn load_request(
     .await?
 }
 
-pub async fn cached_request(
-    target: &Path,
-    repo_url: &str,
-    repo_cache_dir: &Path,
-) -> Result<Option<(Request, swifty_artifacts::RepoSpec)>> {
-    let target = target.to_owned();
-    let repo_url = repo_url.to_owned();
-    let repo_cache_dir = repo_cache_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let Some(cache) = swifty_repo::load_cached_repo_blocking(&repo_cache_dir, &repo_url)
-            .with_context(|| format!("load swifty cache for {repo_url}"))?
-        else {
-            return Ok(None);
-        };
-        let request = request(&target, &cache.repo, &cache.mods, None)?;
-        Ok(Some((request, cache.repo)))
-    })
-    .await?
+pub fn cached_request(target: &Path, cache: &swifty_repo::RepoCacheBlob) -> Result<Request> {
+    request(target, &cache.repo, &cache.mods, None)
 }
 
 fn request(

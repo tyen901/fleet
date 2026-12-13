@@ -1,5 +1,5 @@
-use crate::operations::{local_files, OperationPublisher, OperationStage};
-use fleet_domain::health::LocalFileReport;
+use crate::operations::{local_files, CompletedOperation, OperationPublisher, OperationStage};
+use fleet_domain::health::VerificationKind;
 use fleet_domain::Profile;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -9,16 +9,16 @@ pub(crate) async fn validate(
     state_root: &Path,
     publisher: OperationPublisher,
     cancellation: CancellationToken,
-) -> Result<LocalFileReport, crate::ApiError> {
+) -> Result<CompletedOperation, crate::ApiError> {
     publisher.stage(OperationStage::Validating);
     publisher.stage(OperationStage::LoadingExpectedState);
+    let input = local_files::load(profile, state_root, VerificationKind::ByteExact).await?;
     publisher.stage(OperationStage::VerifyingInventory);
     local_files::inspect(
-        profile,
-        state_root,
+        input,
         cancellation,
         local_files::Inspection::Verify(&publisher),
     )
     .await
-    .map(|inspection| inspection.report)
+    .map(|local| CompletedOperation { local, repo: None })
 }

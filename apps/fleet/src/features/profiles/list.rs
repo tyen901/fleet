@@ -14,10 +14,7 @@ use crate::stores::app_store::AppStore;
 use crate::style::{
     Button, ButtonVariant, ConfirmDialog, IconButton, Notice, NoticeTone, PageFooter,
 };
-use fleet_core::{
-    LocalFileHealth, OperationKind, OperationTerminalStatus, ProfilePrimaryAction,
-    RepoCheckFreshness,
-};
+use fleet_core::{OperationKind, OperationTerminalStatus, ProfilePrimaryAction};
 use icondata::{BsGear, BsPlusLg, BsThreeDots};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,7 +27,7 @@ enum GameStartKind {
 struct ProfileRowViewState {
     id: String,
     name: String,
-    icon_src: Option<String>,
+    icon: Option<(String, String)>,
     can_launch: bool,
     can_join: bool,
     destination: String,
@@ -45,54 +42,37 @@ struct ProfileRowViewState {
 }
 
 fn profile_row_view_state(
-    core: &fleet_core::Core,
     snapshot: &fleet_core::AppState,
     profile: &fleet_core::Profile,
 ) -> ProfileRowViewState {
     let runtime = snapshot.profile_runtime_by_id.get(&profile.id);
     let status = runtime.map(|entry| &entry.status);
-    let needs_fix = fleet_domain::validated_repo_url(&profile.source).is_err()
-        || status.is_some_and(|status| status.primary_action == ProfilePrimaryAction::FixProfile);
+    let action = status.map(|status| status.primary_action);
 
     ProfileRowViewState {
         id: profile.id.clone(),
         name: profile.name.clone(),
-        icon_src: profile_icon_src(core, &snapshot.settings, profile),
+        icon: runtime
+            .and_then(|runtime| runtime.local.as_ref())
+            .filter(|_| snapshot.settings.ui.show_profile_icons)
+            .and_then(|local| local.applied_revision.clone())
+            .map(|revision| (profile.source.clone(), revision)),
         can_launch: status.is_some_and(|status| status.can_launch),
         can_join: status.is_some_and(|status| status.can_join),
         destination: profile.destination.clone(),
-        can_open_folder: status.is_some_and(|state| {
-            state.can_launch
-                || !matches!(
-                    state.local_health,
-                    LocalFileHealth::Unknown
-                        | LocalFileHealth::InvalidProfile
-                        | LocalFileHealth::MissingDestination
-                )
-        }),
+        can_open_folder: status.is_some_and(|status| status.actions.reveal_enabled),
         can_verify: status.is_some_and(|status| status.actions.validate_enabled),
         can_check: status.is_none_or(|status| status.actions.check_enabled),
         manual_check_failed: status.is_some_and(|status| status.manual_check_failed),
-        needs_fix,
-        sync_action: status
-            .filter(|status| !needs_fix && status.actions.sync_enabled)
-            .and_then(|status| match status.primary_action {
-                action @ (ProfilePrimaryAction::Repair | ProfilePrimaryAction::Update) => {
-                    Some(action)
-                }
+        needs_fix: action == Some(ProfilePrimaryAction::FixProfile),
+        sync_action: action.filter(|action| {
+            matches!(
+                action,
                 ProfilePrimaryAction::Sync
-                    if status.local_health == LocalFileHealth::InventoryUnavailable
-                        || runtime
-                            .and_then(|entry| entry.repo_check.as_ref())
-                            .is_some_and(|report| {
-                                report.remote_revision.is_some()
-                                    && report.freshness != RepoCheckFreshness::Error
-                            }) =>
-                {
-                    Some(ProfilePrimaryAction::Sync)
-                }
-                _ => None,
-            }),
+                    | ProfilePrimaryAction::Repair
+                    | ProfilePrimaryAction::Update
+            )
+        }),
         active: runtime.and_then(|runtime| runtime.active.clone()),
         operation_error: runtime
             .and_then(|runtime| runtime.last_operation.as_ref())
@@ -138,10 +118,8 @@ fn spawn_game_start(
 
 #[component]
 pub fn Profiles() -> Element {
-    let bridge = use_context::<FleetBridge>();
     let store = use_context::<AppStore>();
     let nav = use_navigator();
-    let core = bridge.core();
     let snapshot = store.state.read();
     let mut profiles = snapshot.profiles.values().collect::<Vec<_>>();
     profiles.sort_by_cached_key(|profile| profile.name.to_lowercase());
@@ -165,7 +143,7 @@ pub fn Profiles() -> Element {
                         for profile in profiles {
                             ProfileRow {
                                 key: "{profile.id}",
-                                row: profile_row_view_state(&core, &snapshot, profile),
+                                row: profile_row_view_state(&snapshot, profile),
                             }
                         }
                     }
@@ -192,6 +170,17 @@ pub fn Profiles() -> Element {
                     }
                 }),
             }
+        }
+    }
+}
+
+#[component]
+fn ProfileIcon(profile_id: String, source: String) -> Element {
+    let core = use_context::<FleetBridge>().core();
+    let icon_src = use_hook(move || profile_icon_src(&core, &profile_id, &source));
+    rsx! {
+        if let Some(icon_src) = icon_src {
+            img { class: "profile-row__icon", src: icon_src, alt: "" }
         }
     }
 }
@@ -308,8 +297,12 @@ fn ProfileRow(row: ProfileRowViewState) -> Element {
     rsx! {
         div { class: "profile-row", role: "listitem",
             div { class: "profile-row__main",
-                if let Some(icon_src) = row.icon_src {
-                    img { class: "profile-row__icon", src: icon_src, alt: "" }
+                if let Some((source, revision)) = row.icon {
+                    ProfileIcon {
+                        key: "{source}-{revision}",
+                        profile_id: row.id.clone(),
+                        source,
+                    }
                 }
                 div { class: "profile-row__identity",
                     span { class: "profile-row__name", title: row.name.clone(), "{row.name}" }

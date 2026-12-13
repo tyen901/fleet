@@ -488,8 +488,24 @@ pub async fn probe_repo_freshness(
 ) -> Result<RepoProbeResult> {
     let cache_opt = store.load_repo_cache(repo_url).await?;
     let local_revision = cache_opt.as_ref().and_then(repo_blob_revision);
-    let repo_headers =
-        build_conditional_headers(cache_opt.as_ref().and_then(|c| c.repo_http.as_ref()));
+    probe_from_revision(
+        repo_url,
+        local_revision,
+        cache_opt
+            .as_ref()
+            .and_then(|cache| cache.repo_http.as_ref()),
+        downloads,
+    )
+    .await
+}
+
+pub async fn probe_from_revision(
+    repo_url: &str,
+    local_revision: Option<String>,
+    hints: Option<&HttpCacheHints>,
+    downloads: &DownloadService,
+) -> Result<RepoProbeResult> {
+    let repo_headers = build_conditional_headers(hints);
     let repo_id = repo_manifest_id(repo_url);
     let repo_fetch = downloads
         .download_one(repo_id.as_str(), repo_url, repo_headers)
@@ -497,8 +513,8 @@ pub async fn probe_repo_freshness(
     let (remote_revision, freshness) = match repo_fetch {
         Err(_) => (None, RepoFreshness::Error),
         Ok(DownloadResult::NotModified) => {
-            if cache_opt.is_none() {
-                anyhow::bail!("received 304 for repo.json but no cache exists");
+            if local_revision.is_none() {
+                anyhow::bail!("received 304 for repo.json without an installed revision");
             }
             (local_revision.clone(), RepoFreshness::UpToDate)
         }

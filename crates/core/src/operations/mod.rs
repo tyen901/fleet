@@ -25,10 +25,11 @@ pub use events::{
 pub(crate) use runtime::OperationPublisher;
 pub(crate) use runtime::OperationRuntime;
 
-pub(crate) struct LocalInspection {
-    pub report: fleet_domain::LocalFileReport,
-    pub servers: Vec<fleet_domain::RepoServer>,
-    pub mod_names: Vec<String>,
+pub(crate) use crate::state::LocalAssessment as LocalInspection;
+
+pub(crate) struct CompletedOperation {
+    pub local: LocalInspection,
+    pub repo: Option<fleet_domain::health::RepoCheckReport>,
 }
 
 #[cfg(not(feature = "flux"))]

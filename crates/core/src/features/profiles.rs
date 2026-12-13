@@ -2,8 +2,8 @@ use crate::core::run_config_blocking;
 use crate::state::{ensure_profile_runtime_mut, recompute_profile_status, AppState};
 use crate::storage::ProfilesConfig;
 use crate::Core;
-use fleet_domain::{validated_repo_url, Profile, ProfileId, RepoServer};
-use std::path::{Path, PathBuf};
+use fleet_domain::{validated_repo_url, Profile, ProfileId};
+use std::path::Path;
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug)]
@@ -350,114 +350,6 @@ impl Core {
 
         Ok(())
     }
-
-    pub(crate) async fn refresh_profile_repo_cache(
-        &self,
-        profile_id: ProfileId,
-    ) -> Result<(), crate::ApiError> {
-        let profile = if let Some(profile) =
-            self.read_state(|state| state.profiles.get(&profile_id).cloned())
-        {
-            profile
-        } else {
-            return Ok(());
-        };
-
-        let servers = load_cached_repo_servers(
-            &profile,
-            self.profile_state_root_dir().map_err(|e| {
-                crate::ApiError::reported(
-                    "state_root",
-                    "Could not access Fleet data. Check folder permissions.",
-                    e,
-                )
-            })?,
-        )
-        .await?
-        .unwrap_or_default();
-
-        self.update_state(|state| {
-            if state.profiles.get(&profile_id) == Some(&profile) {
-                if let Some(runtime) = state.profile_runtime_by_id.get_mut(&profile_id) {
-                    runtime.repo_servers = servers;
-                    runtime.recompute_status();
-                }
-            }
-        });
-
-        Ok(())
-    }
-}
-pub(crate) fn load_cached_repo_servers_blocking(
-    profile: &Profile,
-    state_root: PathBuf,
-) -> Result<Option<Vec<RepoServer>>, crate::ApiError> {
-    let (cache_root, repo_url) = swifty_cache_target(profile, &state_root)?;
-
-    let Some(cache) =
-        swifty_repo::load_cached_repo_blocking(&cache_root, &repo_url).map_err(|e| {
-            crate::ApiError::reported(
-                "swifty_cache",
-                "Could not read repository data. Run Sync to download it again.",
-                e,
-            )
-        })?
-    else {
-        return Ok(None);
-    };
-
-    let servers = cache
-        .repo
-        .servers
-        .into_iter()
-        .map(|server| RepoServer {
-            address: server.address,
-            port: server.port,
-            password: server.password,
-        })
-        .collect::<Vec<_>>();
-
-    Ok(Some(servers))
-}
-
-pub(crate) async fn load_cached_repo_servers(
-    profile: &Profile,
-    state_root: PathBuf,
-) -> Result<Option<Vec<RepoServer>>, crate::ApiError> {
-    let profile = profile.clone();
-    tokio::task::spawn_blocking(move || load_cached_repo_servers_blocking(&profile, state_root))
-        .await
-        .map_err(|e| {
-            crate::ApiError::reported(
-                "swifty_cache",
-                "Could not read repository data. Run Sync to download it again.",
-                e,
-            )
-        })?
-}
-
-fn swifty_cache_target(
-    profile: &Profile,
-    state_root: &Path,
-) -> Result<(PathBuf, String), crate::ApiError> {
-    profile.dest_path().map_err(|e| {
-        crate::ApiError::reported(
-            "invalid_profile",
-            "Choose a destination folder and a valid repository URL in profile settings.",
-            e,
-        )
-    })?;
-    let repo_url = validated_repo_url(&profile.source).map_err(|e| {
-        crate::ApiError::reported(
-            "invalid_profile",
-            "Choose a destination folder and a valid repository URL in profile settings.",
-            e,
-        )
-    })?;
-    Ok((
-        fleet_domain::repo_cache_dir(state_root, &profile.id),
-        repo_url.to_string(),
-    ))
 }
 
 pub fn validate_profile_name(name: &str) -> bool {
@@ -551,11 +443,8 @@ fn clear_profile_check_state(state: &mut AppState, profile_id: &str, now_ms: u64
     let runtime = ensure_profile_runtime_mut(state, profile_id, now_ms);
     runtime.background.invalidate();
     runtime.background.installed_hint = false;
-    runtime.repo_servers.clear();
-    runtime.repo_check = None;
-    runtime.check = None;
-    runtime.validation = None;
-    runtime.materialization = None;
+    runtime.local = None;
+    runtime.remote_check = None;
     runtime.last_operation = None;
     recompute_profile_status(state, profile_id);
 }
@@ -720,28 +609,27 @@ mod tests {
             profile_id.clone(),
             crate::state::ProfileRuntimeState {
                 profile_id: profile_id.clone(),
-                repo_check: Some(RepoCheckReport {
+                remote_check: Some(RepoCheckReport {
                     profile_id: profile_id.clone(),
                     local_revision: Some("local".to_string()),
                     remote_revision: None,
                     freshness: RepoCheckFreshness::Unknown,
                     checked_at_unix_ms: 10,
                 }),
-                check: Some(LocalFileReport {
-                    profile_id: profile_id.clone(),
-                    verification: fleet_domain::VerificationKind::Fast,
-                    health: LocalFileHealth::Dirty,
-                    checked_at_unix_ms: 10,
-                }),
-                validation: None,
-                materialization: None,
+                local: Some(std::sync::Arc::new(crate::LocalAssessment::new(
+                    LocalFileReport {
+                        profile_id: profile_id.clone(),
+                        verification: fleet_domain::VerificationKind::Fast,
+                        health: LocalFileHealth::Dirty,
+                        checked_at_unix_ms: 10,
+                    },
+                ))),
                 active: Some(crate::state::ActiveOperationState::new(
                     7,
                     fleet_domain::health::OperationKind::Check,
                     10,
                 )),
                 last_operation: None,
-                repo_servers: Vec::new(),
                 background: Default::default(),
                 status: crate::state::ProfileStatusState::unknown(10),
             },
@@ -753,10 +641,8 @@ mod tests {
             .profile_runtime_by_id
             .get(&profile_id)
             .expect("profile runtime");
-        assert!(updated.repo_check.is_none());
-        assert!(updated.check.is_none());
-        assert!(updated.validation.is_none());
-        assert!(updated.materialization.is_none());
+        assert!(updated.remote_check.is_none());
+        assert!(updated.local.is_none());
         assert!(updated.active.is_some());
         assert_eq!(updated.status.last_check_ms, 0);
     }

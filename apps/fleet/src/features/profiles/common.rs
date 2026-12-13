@@ -153,22 +153,14 @@ pub(crate) fn profile_not_found_page(nav: Navigator) -> Element {
 
 pub(crate) fn profile_icon_src(
     core: &fleet_core::Core,
-    settings: &fleet_core::AppSettings,
-    profile: &fleet_core::Profile,
+    profile_id: &str,
+    source: &str,
 ) -> Option<String> {
-    if !settings.ui.show_profile_icons {
-        return None;
-    }
-
-    let repo_url = fleet_domain::validated_repo_url(&profile.source).ok()?;
+    let repo_url = fleet_domain::validated_repo_url(source).ok()?;
 
     let state_root = core.profile_state_root_dir().ok()?;
-    let repo_cache_root = fleet_domain::repo_cache_dir(&state_root, &profile.id);
+    let repo_cache_root = fleet_domain::repo_cache_dir(&state_root, profile_id);
     let icon_path = swifty_repo::repo_icon_cache_path(&repo_cache_root, repo_url);
-    if !icon_path.is_file() {
-        return None;
-    }
-
     let icon_bytes = std::fs::read(icon_path).ok()?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(icon_bytes);
     Some(format!("data:image/png;base64,{encoded}"))

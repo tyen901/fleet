@@ -5,6 +5,7 @@ use fleet_domain::health::{
 use fleet_domain::OperationSessionId;
 use fleet_domain::{ApiError, AppSettings, Profile, ProfileId, RepoServer};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
 pub struct AppState {
@@ -17,15 +18,35 @@ pub struct AppState {
 #[derive(Clone, Debug)]
 pub struct ProfileRuntimeState {
     pub profile_id: ProfileId,
-    pub repo_check: Option<RepoCheckReport>,
-    pub check: Option<LocalFileReport>,
-    pub validation: Option<LocalFileReport>,
-    pub materialization: Option<LocalFileReport>,
+    pub local: Option<Arc<LocalAssessment>>,
+    pub remote_check: Option<RepoCheckReport>,
     pub active: Option<ActiveOperationState>,
     pub last_operation: Option<OperationOutcomeState>,
-    pub repo_servers: Vec<RepoServer>,
     pub(crate) background: BackgroundCheck,
     pub status: ProfileStatusState,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalAssessment {
+    pub report: LocalFileReport,
+    pub applied_revision: Option<String>,
+    pub servers: Vec<RepoServer>,
+    pub mod_names: Vec<String>,
+    #[cfg(feature = "flux")]
+    pub(crate) http_hints: Option<swifty_repo::HttpCacheHints>,
+}
+
+impl LocalAssessment {
+    pub(crate) fn new(report: LocalFileReport) -> Self {
+        Self {
+            report,
+            applied_revision: None,
+            servers: Vec::new(),
+            mod_names: Vec::new(),
+            #[cfg(feature = "flux")]
+            http_hints: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -42,6 +63,7 @@ pub(crate) struct BackgroundCheck {
 pub(crate) struct PendingProbe {
     pub id: u64,
     pub manual: bool,
+    pub started: bool,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -59,13 +81,10 @@ impl ProfileRuntimeState {
     pub fn new(profile_id: ProfileId, now_ms: u64) -> Self {
         let mut state = Self {
             profile_id,
-            repo_check: None,
-            check: None,
-            validation: None,
-            materialization: None,
+            local: None,
+            remote_check: None,
             active: None,
             last_operation: None,
-            repo_servers: Vec::new(),
             background: BackgroundCheck::default(),
             status: ProfileStatusState::unknown(now_ms),
         };
@@ -73,12 +92,27 @@ impl ProfileRuntimeState {
         state
     }
 
-    pub(crate) fn apply_local_check(&mut self, report: &LocalFileReport) {
-        self.check = Some(report.clone());
-        if report.health != LocalFileHealth::Clean {
-            self.validation = None;
-            self.materialization = None;
+    pub(crate) fn apply_local(&mut self, assessment: LocalAssessment) {
+        if self.applied_revision() != assessment.applied_revision.as_deref() {
+            self.remote_check = None;
+            self.background.manual_error = false;
+            #[cfg(feature = "flux")]
+            if self
+                .background
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.started)
+            {
+                self.background.invalidate();
+            }
         }
+        self.local = Some(Arc::new(assessment));
+    }
+
+    pub(crate) fn applied_revision(&self) -> Option<&str> {
+        self.local
+            .as_ref()
+            .and_then(|local| local.applied_revision.as_deref())
     }
 
     pub fn recompute_status(&mut self) {
@@ -106,6 +140,10 @@ impl ActiveOperationState {
             started_at_unix_ms: now_ms,
             updated_at_unix_ms: now_ms,
         }
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        !self.cancel_requested && self.progress.active_stage != OperationStage::Finalizing
     }
 }
 
@@ -153,6 +191,7 @@ pub struct ProfileActionAvailability {
     pub sync_enabled: bool,
     pub check_enabled: bool,
     pub validate_enabled: bool,
+    pub reveal_enabled: bool,
 
     pub sync_running: bool,
     pub check_running: bool,
@@ -247,53 +286,23 @@ pub fn recompute_profile_status(state: &mut AppState, profile_id: &str) {
 }
 
 fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
-    let latest_local = [
-        runtime.check.as_ref(),
-        runtime.validation.as_ref(),
-        runtime.materialization.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .max_by_key(|report| report.checked_at_unix_ms);
-    let local_health = if runtime
-        .last_operation
+    let local_health = runtime
+        .local
         .as_ref()
-        .and_then(|outcome| outcome.error.as_ref())
-        .is_some_and(|error| error.code == crate::operations::INVENTORY_CORRUPT)
-    {
-        LocalFileHealth::InventoryCorrupt
-    } else {
-        latest_local
-            .map(|report| report.health.clone())
-            .unwrap_or(LocalFileHealth::Unknown)
-    };
-    let repo_freshness = runtime
-        .repo_check
+        .map_or(LocalFileHealth::Unknown, |local| {
+            local.report.health.clone()
+        });
+    let remote = runtime
+        .remote_check
         .as_ref()
-        .map(|report| report.freshness.clone());
+        .filter(|report| report.local_revision.as_deref() == runtime.applied_revision());
+    let repo_freshness = remote.map(|report| report.freshness.clone());
     let last_check_ms = runtime
-        .repo_check
+        .local
         .as_ref()
-        .map(|report| report.checked_at_unix_ms)
+        .map(|local| local.report.checked_at_unix_ms)
         .into_iter()
-        .chain(
-            runtime
-                .check
-                .as_ref()
-                .map(|report| report.checked_at_unix_ms),
-        )
-        .chain(
-            runtime
-                .validation
-                .as_ref()
-                .map(|report| report.checked_at_unix_ms),
-        )
-        .chain(
-            runtime
-                .materialization
-                .as_ref()
-                .map(|report| report.checked_at_unix_ms),
-        )
+        .chain(remote.map(|report| report.checked_at_unix_ms))
         .max()
         .unwrap_or(0);
 
@@ -312,14 +321,8 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
         .as_ref()
         .is_some_and(|active| active.cancel_requested);
     let can_run_actions = !operation_active;
-    let invalid_profile = local_health == LocalFileHealth::InvalidProfile
-        || runtime.last_operation.as_ref().is_some_and(|outcome| {
-            outcome
-                .error
-                .as_ref()
-                .is_some_and(|error| error.code == "invalid_profile")
-        });
-    let repo_check_failed = matches!(repo_freshness, Some(RepoCheckFreshness::Error));
+    let invalid_profile = local_health == LocalFileHealth::InvalidProfile;
+    let repo_check_failed = runtime.background.manual_error;
     let failed_operation = runtime.last_operation.as_ref().and_then(|outcome| {
         (outcome.status == OperationTerminalStatus::Failed).then_some(outcome.operation)
     });
@@ -368,12 +371,7 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
             | LocalFileHealth::InventoryUnavailable
             | LocalFileHealth::InventoryCorrupt => ProfileStatusHeadline::NeedsSync,
             LocalFileHealth::InvalidProfile => ProfileStatusHeadline::ActionRequired,
-            LocalFileHealth::Unknown => match repo_freshness {
-                Some(RepoCheckFreshness::UpToDate) => ProfileStatusHeadline::StatusUnknown,
-                Some(RepoCheckFreshness::Error) => ProfileStatusHeadline::UpdateCheckFailed,
-                Some(RepoCheckFreshness::Unknown) | None => ProfileStatusHeadline::StatusUnknown,
-                Some(RepoCheckFreshness::UpdateAvailable) => ProfileStatusHeadline::UpdateAvailable,
-            },
+            LocalFileHealth::Unknown => ProfileStatusHeadline::StatusUnknown,
         }
     };
 
@@ -384,44 +382,49 @@ fn derive_profile_status(runtime: &ProfileRuntimeState) -> ProfileStatusState {
     } else if matches!(
         local_health,
         LocalFileHealth::Dirty | LocalFileHealth::Missing | LocalFileHealth::InventoryCorrupt
-    ) || (local_health == LocalFileHealth::MissingDestination
-        && runtime
-            .repo_check
-            .as_ref()
-            .is_some_and(|report| report.local_revision.is_some()))
-    {
+    ) {
         ProfilePrimaryAction::Repair
     } else if matches!(
         local_health,
         LocalFileHealth::MissingDestination
             | LocalFileHealth::ExpectedStateUnavailable
             | LocalFileHealth::InventoryUnavailable
-    ) || sync_failed
-        || canceled_operation == Some(OperationKind::Sync)
-    {
+    ) {
         ProfilePrimaryAction::Sync
-    } else if repo_freshness == Some(RepoCheckFreshness::UpdateAvailable) {
+    } else if local_health == LocalFileHealth::Clean
+        && repo_freshness == Some(RepoCheckFreshness::UpdateAvailable)
+    {
         ProfilePrimaryAction::Update
+    } else if sync_failed || canceled_operation == Some(OperationKind::Sync) {
+        ProfilePrimaryAction::Sync
     } else {
         ProfilePrimaryAction::CheckForUpdates
     };
 
+    let provisional = local_health == LocalFileHealth::Unknown && runtime.background.installed_hint;
+    let can_launch = !exclusive_operation_active
+        && !invalid_profile
+        && (local_health == LocalFileHealth::Clean || provisional);
+    let can_join = can_launch
+        && runtime
+            .local
+            .as_ref()
+            .is_some_and(|local| crate::features::arma3::has_join_server(&local.servers));
     let actions = ProfileActionAvailability {
         sync_enabled: can_run_actions && !invalid_profile,
         check_enabled: can_run_actions && !invalid_profile,
         validate_enabled: can_run_actions && !invalid_profile,
+        reveal_enabled: can_launch
+            || !matches!(
+                local_health,
+                LocalFileHealth::Unknown
+                    | LocalFileHealth::InvalidProfile
+                    | LocalFileHealth::MissingDestination
+            ),
         sync_running,
         check_running,
         validate_running,
     };
-    let provisional = local_health == LocalFileHealth::Unknown && runtime.background.installed_hint;
-    let can_launch = !exclusive_operation_active
-        && !invalid_profile
-        && failed_operation.is_none()
-        && canceled_operation.is_none()
-        && (local_health == LocalFileHealth::Clean || provisional);
-    let can_join = can_launch
-        && (provisional || crate::features::arma3::has_join_server(&runtime.repo_servers));
 
     ProfileStatusState {
         headline,
@@ -515,12 +518,12 @@ mod tests {
         );
 
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
             health: LocalFileHealth::MissingDestination,
             checked_at_unix_ms: 1,
-        });
+        }));
 
         let status = derive_profile_status(state.profile_runtime_by_id.get("p1").expect("runtime"));
         assert_eq!(status.headline, ProfileStatusHeadline::MissingDestination);
@@ -530,7 +533,7 @@ mod tests {
         assert!(!status.has_error);
 
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 2);
-        runtime.repo_check = Some(RepoCheckReport {
+        runtime.remote_check = Some(RepoCheckReport {
             profile_id: "p1".to_string(),
             local_revision: Some("installed".to_string()),
             remote_revision: Some("installed".to_string()),
@@ -539,13 +542,19 @@ mod tests {
         });
         assert_eq!(
             derive_profile_status(runtime).primary_action,
-            ProfilePrimaryAction::Repair
+            ProfilePrimaryAction::Sync
         );
     }
 
     #[test]
     fn damaged_inventory_after_validate_offers_explicit_repair() {
         let mut runtime = super::ProfileRuntimeState::new("profile".to_owned(), 0);
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
+            profile_id: "profile".into(),
+            verification: fleet_domain::VerificationKind::ByteExact,
+            health: LocalFileHealth::InventoryCorrupt,
+            checked_at_unix_ms: 1,
+        }));
         runtime.last_operation = Some(OperationOutcomeState {
             session_id: 1,
             operation: OperationKind::Validate,
@@ -566,7 +575,7 @@ mod tests {
     #[test]
     fn installed_profile_distinguishes_absent_inventory_from_damage() {
         let mut runtime = super::ProfileRuntimeState::new("profile".to_owned(), 0);
-        runtime.repo_check = Some(RepoCheckReport {
+        runtime.remote_check = Some(RepoCheckReport {
             profile_id: "profile".to_owned(),
             local_revision: Some("installed".to_owned()),
             remote_revision: Some("installed".to_owned()),
@@ -583,12 +592,12 @@ mod tests {
                 ProfilePrimaryAction::Repair,
             ),
         ] {
-            runtime.check = Some(LocalFileReport {
+            runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
                 profile_id: "profile".to_owned(),
                 verification: fleet_domain::VerificationKind::Fast,
                 health,
                 checked_at_unix_ms: 1,
-            });
+            }));
             let status = derive_profile_status(&runtime);
             assert_eq!(status.primary_action, expected);
             assert!(status.actions.sync_enabled);
@@ -611,13 +620,13 @@ mod tests {
         );
 
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
             health: LocalFileHealth::Dirty,
             checked_at_unix_ms: 1,
-        });
-        runtime.repo_check = Some(RepoCheckReport {
+        }));
+        runtime.remote_check = Some(RepoCheckReport {
             profile_id: "p1".to_string(),
             local_revision: Some("old".to_string()),
             remote_revision: Some("new".to_string()),
@@ -634,17 +643,19 @@ mod tests {
     #[test]
     fn clean_profiles_offer_check_and_new_versions_offer_update() {
         let mut runtime = super::ProfileRuntimeState::new("p1".to_string(), 0);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
             health: LocalFileHealth::Clean,
             checked_at_unix_ms: 1,
-        });
+        }));
         assert_eq!(
             derive_profile_status(&runtime).primary_action,
             ProfilePrimaryAction::CheckForUpdates
         );
-        runtime.repo_check = Some(RepoCheckReport {
+        std::sync::Arc::make_mut(runtime.local.as_mut().unwrap()).applied_revision =
+            Some("old".into());
+        runtime.remote_check = Some(RepoCheckReport {
             profile_id: "p1".to_string(),
             local_revision: Some("old".to_string()),
             remote_revision: Some("new".to_string()),
@@ -660,13 +671,13 @@ mod tests {
     #[test]
     fn failed_remote_probe_does_not_hide_a_detected_local_repair() {
         let mut runtime = super::ProfileRuntimeState::new("p1".to_string(), 0);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
             health: LocalFileHealth::Dirty,
             checked_at_unix_ms: 1,
-        });
-        runtime.repo_check = Some(RepoCheckReport {
+        }));
+        runtime.remote_check = Some(RepoCheckReport {
             profile_id: "p1".to_string(),
             local_revision: Some("installed".to_string()),
             remote_revision: None,
@@ -732,12 +743,12 @@ mod tests {
             },
         );
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
             health: LocalFileHealth::Clean,
             checked_at_unix_ms: 1,
-        });
+        }));
         runtime.active = Some(super::ActiveOperationState::new(
             1,
             OperationKind::Validate,
@@ -765,12 +776,12 @@ mod tests {
             },
         );
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.validation = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::ByteExact,
             health: LocalFileHealth::Dirty,
             checked_at_unix_ms: 1,
-        });
+        }));
 
         let status = derive_profile_status(state.profile_runtime_by_id.get("p1").expect("runtime"));
 
@@ -795,12 +806,12 @@ mod tests {
         );
 
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
             health: LocalFileHealth::Clean,
             checked_at_unix_ms: 1,
-        });
+        }));
         runtime.active = Some(super::ActiveOperationState::new(1, OperationKind::Check, 1));
 
         let status = derive_profile_status(state.profile_runtime_by_id.get("p1").expect("runtime"));
@@ -824,9 +835,22 @@ mod tests {
         assert!(!derive_profile_status(runtime).can_launch);
         runtime.background.installed_hint = true;
         let status = derive_profile_status(runtime);
-        assert!(status.can_launch && status.can_join);
+        assert!(status.can_launch && !status.can_join);
         assert!(runtime.active.is_none());
         assert_eq!(status.local_health, LocalFileHealth::Unknown);
+        let mut installed = super::LocalAssessment::new(LocalFileReport {
+            profile_id: "p1".into(),
+            verification: fleet_domain::VerificationKind::Fast,
+            health: LocalFileHealth::Unknown,
+            checked_at_unix_ms: 2,
+        });
+        installed.servers.push(fleet_domain::RepoServer {
+            address: "127.0.0.1".into(),
+            port: 2302,
+            password: String::new(),
+        });
+        runtime.apply_local(installed);
+        assert!(derive_profile_status(runtime).can_join);
     }
 
     #[test]
@@ -843,12 +867,12 @@ mod tests {
             },
         );
         let runtime = ensure_profile_runtime_mut(&mut state, "p1", 1);
-        runtime.check = Some(LocalFileReport {
+        runtime.apply_local(super::LocalAssessment::new(LocalFileReport {
             profile_id: "p1".to_string(),
             verification: fleet_domain::VerificationKind::Fast,
-            health: LocalFileHealth::Clean,
+            health: LocalFileHealth::Unknown,
             checked_at_unix_ms: 1,
-        });
+        }));
 
         for (operation, expected) in [
             (OperationKind::Check, ProfileStatusHeadline::CheckFailed),

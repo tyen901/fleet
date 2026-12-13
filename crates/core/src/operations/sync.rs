@@ -1,6 +1,6 @@
 use crate::operations::progress;
-use crate::operations::{local_files, OperationPublisher, OperationStage};
-use fleet_domain::health::{RepoCheckFreshness, RepoCheckReport, SyncReport, VerificationKind};
+use crate::operations::{local_files, CompletedOperation, OperationPublisher, OperationStage};
+use fleet_domain::health::{RepoCheckFreshness, RepoCheckReport, VerificationKind};
 use fleet_domain::{validated_repo_url, LocalFileHealth, Profile};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -11,7 +11,7 @@ pub(crate) async fn sync(
     publisher: OperationPublisher,
     cancel: CancellationToken,
     inventory_policy: fleet_flux::InventoryPolicy,
-) -> Result<SyncReport, crate::ApiError> {
+) -> Result<CompletedOperation, crate::ApiError> {
     publisher.stage(OperationStage::Validating);
     let dest = profile.dest_path().map_err(|error| {
         crate::ApiError::reported(
@@ -79,16 +79,20 @@ pub(crate) async fn sync(
         )
     })?;
     let revision = swifty_repo::repo_blob_revision(&installed);
-    Ok(SyncReport {
-        profile_id: profile.id.clone(),
-        repo: RepoCheckReport {
+    Ok(CompletedOperation {
+        repo: Some(RepoCheckReport {
             profile_id: profile.id.clone(),
             local_revision: revision.clone(),
             remote_revision: revision,
             freshness: RepoCheckFreshness::UpToDate,
             checked_at_unix_ms: fleet_domain::time::now_unix_ms(),
-        },
-        local: local_files::report(profile, verification, LocalFileHealth::Clean),
+        }),
+        local: local_files::assessment(
+            profile,
+            verification,
+            LocalFileHealth::Clean,
+            Some(&installed),
+        ),
     })
 }
 

@@ -15,7 +15,7 @@ pub(crate) fn OperationCancel(active: ActiveOperationState) -> Element {
     rsx! {
         Button {
             variant: ButtonVariant::Secondary,
-            disabled: stopping || finishing,
+            disabled: !active.can_cancel(),
             onclick: move |_| { let _ = bridge.core().cancel_session(active.session_id); },
             if stopping { {t!("stopping")} } else if finishing { {t!("finishing")} } else { {t!("cancel")} }
         }

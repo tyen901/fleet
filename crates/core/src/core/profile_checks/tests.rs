@@ -1,5 +1,6 @@
 use super::*;
 use crate::{AppState, ProfileRuntimeState, ProfilesConfig};
+use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{timeout, Duration};
@@ -76,6 +77,20 @@ async fn manual_check_shares_probe_and_keeps_the_last_confirmation_on_failure() 
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (core, profile) = profile_core(root.path(), &listener);
+    let sync = core
+        .start_operation(ID.into(), OperationKind::Sync)
+        .await
+        .unwrap();
+    respond(request(&listener).await, &manifest("0")).await;
+    timeout(WAIT, core.await_finished(sync))
+        .await
+        .unwrap()
+        .unwrap();
+    core.replace_state(
+        crate::core::runtime::load_initial_state(&core)
+            .await
+            .unwrap(),
+    );
     core.start_profile_checks(ID, true);
     let pending = request(&listener).await;
     let probe_id = || {
@@ -90,14 +105,17 @@ async fn manual_check_shares_probe_and_keeps_the_last_confirmation_on_failure() 
     };
     let first = probe_id();
     respond(pending, "invalid").await;
-    wait_for(&core, |r| r.background.probe.is_none() && r.check.is_some()).await;
+    wait_for(&core, |r| {
+        r.background.probe.is_none() && r.status.can_launch
+    })
+    .await;
     core.update_state(|s| {
         let runtime = s.profile_runtime_by_id.get_mut(ID).unwrap();
         assert!(!runtime.status.manual_check_failed);
-        assert!(runtime.repo_check.is_none());
-        runtime.repo_check = Some(RepoCheckReport {
+        assert!(runtime.remote_check.is_none());
+        runtime.remote_check = Some(RepoCheckReport {
             profile_id: ID.into(),
-            local_revision: Some("old".into()),
+            local_revision: runtime.applied_revision().map(str::to_owned),
             remote_revision: Some("new".into()),
             freshness: RepoCheckFreshness::UpdateAvailable,
             checked_at_unix_ms: 1,
@@ -239,7 +257,7 @@ async fn launch_and_join_finish_while_the_update_server_is_still_waiting() {
     use crate::core::runtime::load_initial_state;
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (core, profile) = profile_core(root.path(), &listener);
+    let (core, _) = profile_core(root.path(), &listener);
     let mut settings = crate::AppSettings::default();
     let game = root.path().join("arma3_x64.exe");
     std::fs::write(&game, []).unwrap();
@@ -257,22 +275,21 @@ async fn launch_and_join_finish_while_the_update_server_is_still_waiting() {
         .unwrap()
         .unwrap();
     core.replace_state(load_initial_state(&core).await.unwrap());
-    core.publish_install_hint(&profile).await;
-    core.read_state(|s| {
-        let row = &s.profile_runtime_by_id[ID];
-        assert!(row.status.can_launch && row.status.can_join && row.check.is_none());
-    });
     // Automatic network checks disabled: local readiness alone allows play.
     core.start_profile_checks(ID, false);
-    wait_for(&core, |r| r.check.is_some() && r.status.can_join).await;
+    wait_for(&core, |r| {
+        r.status.local_health == LocalFileHealth::Clean && r.status.can_join
+    })
+    .await;
     assert!(core.read_state(|s| s.profile_runtime_by_id[ID].background.probe.is_none()));
     let launch = core
         .arma3_launch_by_profile_id(ID.into(), None, true)
         .await
         .unwrap();
     assert!(launch.pid.is_none());
-    core.probe_updates(&profile, false);
+    core.start_profile_checks(ID, true);
     let held = request(&listener).await;
+    wait_for(&core, |r| !r.background.installed_hint).await;
 
     for join in [true, false] {
         core.start_profile_checks(ID, false);
@@ -313,4 +330,52 @@ async fn launch_and_join_finish_while_the_update_server_is_still_waiting() {
             && r.status.can_join
     })
     .await;
+}
+
+#[tokio::test]
+async fn clean_validation_of_a_restored_destination_refreshes_join() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (core, profile) = profile_core(root.path(), &listener);
+    let sync = core
+        .start_operation(ID.into(), OperationKind::Sync)
+        .await
+        .unwrap();
+    respond(request(&listener).await, &manifest("0")).await;
+    timeout(WAIT, core.await_finished(sync))
+        .await
+        .unwrap()
+        .unwrap();
+    let target = profile.dest_path().unwrap();
+    let parked = root.path().join("parked-pack");
+    std::fs::rename(&target, &parked).unwrap();
+    core.start_profile_checks(ID, false);
+    wait_for(&core, |r| {
+        r.status.local_health == LocalFileHealth::MissingDestination
+    })
+    .await;
+    core.update_state(|state| {
+        let row = state.profile_runtime_by_id.get_mut(ID).unwrap();
+        assert!(!row.status.can_join);
+        std::sync::Arc::make_mut(row.local.as_mut().unwrap())
+            .servers
+            .clear();
+    });
+    std::fs::rename(parked, target).unwrap();
+    let validate = core
+        .start_operation(ID.into(), OperationKind::Validate)
+        .await
+        .unwrap();
+    timeout(WAIT, core.await_finished(validate))
+        .await
+        .unwrap()
+        .unwrap();
+    core.read_state(|s| {
+        let row = &s.profile_runtime_by_id[ID];
+        assert!(row.status.can_launch && row.status.can_join);
+        let local = row.local.as_ref().unwrap();
+        assert_eq!(local.report.verification, VerificationKind::ByteExact);
+        assert_eq!(local.servers[0].address, "127.0.0.1");
+        assert!(local.applied_revision.is_some());
+    });
 }

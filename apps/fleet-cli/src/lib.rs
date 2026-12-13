@@ -93,7 +93,7 @@ pub async fn run() -> anyhow::Result<()> {
     })?;
     let args: Vec<String> = std::env::args().collect();
     info!(?args, "fleet-cli launched");
-    let core = Core::new_in_current_runtime_for_command(cli.config_dir)?;
+    let core = Core::new_in_current_runtime_for_command(cli.config_dir).await?;
     let result = commands::dispatch(&core, cli.command).await;
     if let Err(ref err) = result {
         error!(error = %err, "fleet-cli failed");

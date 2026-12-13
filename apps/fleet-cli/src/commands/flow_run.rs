@@ -85,19 +85,20 @@ pub(crate) async fn run_validation_session(
 #[cfg(test)]
 mod tests {
     use super::{run_sync_session, FlowOutput, FlowRunOptions};
-    use fleet_core::{Core, OperationKind, OperationSessionEventKind, Profile};
+    use fleet_core::{CancelResult, Core, OperationKind, OperationSessionEventKind, Profile};
     use fleet_domain::AppSettings;
     use std::time::Duration;
 
     #[tokio::test]
-    async fn explicit_command_starts_while_startup_check_is_enabled() {
+    async fn startup_state_does_not_replace_a_cancelable_explicit_command() {
         let temp_dir = tempfile::tempdir().expect("test config directory");
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut settings = AppSettings::default();
         settings.startup.auto_check_profiles_on_startup = true;
         let profile = Profile {
             id: "p1".to_string(),
             name: "Profile".to_string(),
-            source: "file:///invalid/repo.json".to_string(),
+            source: format!("http://{}/repo.json", server.local_addr().unwrap()),
             destination: temp_dir.path().join("profile").display().to_string(),
             ..Default::default()
         };
@@ -113,39 +114,39 @@ mod tests {
         )
         .expect("write profiles");
         let core = Core::new_in_current_runtime_for_command(Some(temp_dir.path().to_path_buf()))
+            .await
             .expect("core");
-        let mut state = core.subscribe_state();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while state.borrow().version == 0 || !state.borrow().profiles.contains_key("p1") {
-                state
-                    .changed()
-                    .await
-                    .expect("core state channel must stay open");
-            }
-        })
-        .await
-        .expect("core must load the fixture");
+        assert!(core.subscribe_state().borrow().profiles.contains_key("p1"));
 
         let mut events = core.subscribe_events();
         let session_id = core
             .start_operation("p1".to_string(), OperationKind::Sync)
             .await
             .expect("start sync");
+        let (_held, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+            .await
+            .expect("sync must reach the metadata server")
+            .unwrap();
+        assert_eq!(
+            core.cancel_session(session_id).unwrap(),
+            CancelResult::Requested
+        );
         loop {
             let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
                 .await
                 .expect("sync must finish")
                 .expect("event channel must stay open");
-            if event.session_id == session_id
-                && matches!(
-                    event.kind,
-                    OperationSessionEventKind::Finished { .. }
-                        | OperationSessionEventKind::Failed { .. }
-                        | OperationSessionEventKind::Canceled
-                )
-            {
+            if event.session_id != session_id {
+                continue;
+            }
+            if matches!(event.kind, OperationSessionEventKind::Canceled) {
                 break;
             }
+            assert!(!matches!(
+                event.kind,
+                OperationSessionEventKind::Finished { .. }
+                    | OperationSessionEventKind::Failed { .. }
+            ));
         }
 
         let report = tokio::time::timeout(
