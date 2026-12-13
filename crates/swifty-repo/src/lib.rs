@@ -245,10 +245,16 @@ pub async fn fetch_repo_metadata(
 ) -> Result<PendingRepo> {
     debug!(repo_url, "swifty sync start");
 
-    // Step A: load cache (optional)
-    let cache_opt = store.load_repo_cache(repo_url).await?;
+    let cache_opt = match store.load_repo_cache(repo_url).await {
+        Ok(cache) => cache,
+        Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
+            debug!(repo_url, %error, "ignoring invalid cached repository and its HTTP validators");
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let repo_headers =
-        build_conditional_headers(cache_opt.as_ref().and_then(|c| c.repo_http.as_ref()))?;
+        build_conditional_headers(cache_opt.as_ref().and_then(|c| c.repo_http.as_ref()));
     let repo_id = repo_manifest_id(repo_url);
     let repo_fetch = downloads
         .download_one(repo_id.as_str(), repo_url, repo_headers)
@@ -333,13 +339,15 @@ pub async fn fetch_repo_metadata(
     // Step D: plan which mods to fetch
     let mut mods_to_fetch: Vec<String> = Vec::new();
     for (k, desired) in &remote_mods {
-        match cache.mods.get(k) {
-            None => mods_to_fetch.push(k.clone()),
-            Some(existing) => {
-                if existing.checksum != desired.checksum {
-                    mods_to_fetch.push(k.clone())
-                }
-            }
+        if !cache.mods.get(k).is_some_and(|existing| {
+            existing.checksum == desired.checksum
+                && validate_mod_manifest(k, desired.checksum, &existing.manifest)
+                    .inspect_err(
+                        |error| debug!(mod_name = k, %error, "ignoring invalid cached mod"),
+                    )
+                    .is_ok()
+        }) {
+            mods_to_fetch.push(k.clone());
         }
     }
 
@@ -394,25 +402,28 @@ pub async fn fetch_repo_metadata(
                                 .strip_prefix("mod:")
                                 .context("unexpected mod.srf download identifier")?
                                 .to_string();
-                            let bytes_len = out.bytes.len();
+                            let checksum = remote_mods.get(&expected_name).context("missing expected mod")?.checksum;
                             parsers.spawn_blocking(move || {
                                 let parsed = swifty_artifacts::read_mod_srf(&out.bytes)
                                     .with_context(|| format!("parse mod.srf {expected_name}"))?;
-                                Ok::<_, anyhow::Error>((expected_name, bytes_len, parsed))
+                                validate_mod_manifest(&expected_name, checksum, &parsed)?;
+                                debug!(
+                                    mod_name = parsed.name.as_str(),
+                                    mod_checksum = ?checksum,
+                                    bytes = out.bytes.len(),
+                                    "parsed mod.srf"
+                                );
+                                Ok::<_, anyhow::Error>((expected_name, CachedModSrf { checksum, manifest: parsed }))
                             });
                         }
                         None => downloads_finished = true,
                     }
                 }
                 parsed = parsers.join_next(), if !parsers.is_empty() => {
-                    let parsed = parsed
+                    let (name, cached) = parsed
                         .expect("parser task exists")
                         .context("join mod.srf parser")??;
-                    cache_parsed_mod_srf(
-                        parsed,
-                        &remote_mods,
-                        &mut cache,
-                    )?;
+                    cache.mods.insert(name, cached);
                 }
             }
         }
@@ -425,35 +436,48 @@ pub async fn fetch_repo_metadata(
     })
 }
 
-fn cache_parsed_mod_srf(
-    (expected_name, bytes_len, parsed): (String, usize, swifty_artifacts::SrfMod),
-    remote_mods: &BTreeMap<String, &swifty_artifacts::RepoMod>,
-    cache: &mut RepoCacheBlob,
+pub fn validate_mod_manifest(
+    expected_name: &str,
+    expected_checksum: swifty_artifacts::Md5Digest,
+    manifest: &swifty_artifacts::SrfMod,
 ) -> Result<()> {
-    debug!(
-        mod_name = parsed.name.as_str(),
-        mod_checksum = ?parsed.checksum,
-        bytes = bytes_len,
-        "parsed mod.srf"
+    anyhow::ensure!(
+        manifest.name.eq_ignore_ascii_case(expected_name),
+        "mod.srf name {} does not match requested mod {expected_name}",
+        manifest.name,
     );
-    let name = parsed.name.to_ascii_lowercase();
-    if name != expected_name {
-        anyhow::bail!("mod.srf name {name} does not match requested mod {expected_name}");
-    }
-    let expected_checksum = remote_mods
-        .get(&name)
-        .context("missing remote checksum")?
-        .checksum;
-    if parsed.checksum != expected_checksum {
-        anyhow::bail!("checksum mismatch for mod {name}");
-    }
-    cache.mods.insert(
-        name,
-        CachedModSrf {
-            checksum: expected_checksum,
-            manifest: parsed,
-        },
+    anyhow::ensure!(
+        manifest.checksum == expected_checksum,
+        "checksum mismatch for mod {expected_name}"
     );
+    for file in &manifest.files {
+        validate_file(manifest, file)?;
+    }
+    Ok(())
+}
+
+fn validate_file(
+    manifest: &swifty_artifacts::SrfMod,
+    file: &swifty_artifacts::SrfFile,
+) -> Result<()> {
+    let name = &manifest.name;
+    let path = &file.path;
+    if file.length > 0 {
+        swifty_artifacts::validate_parts_swifty_strict(path, file.length, &file.parts)
+            .with_context(|| format!("invalid swifty parts: mod={name} path={path}"))?;
+        let derived = swifty_artifacts::file_md5_from_parts(&file.parts);
+        anyhow::ensure!(
+            derived == file.checksum,
+            "invalid swifty file checksum: mod={name} path={path} expected={} derived={}",
+            file.checksum.to_hex_upper(),
+            derived.to_hex_upper(),
+        );
+    } else {
+        anyhow::ensure!(
+            !file.parts.iter().any(|part| part.length > 0),
+            "invalid swifty parts for empty file: mod={name} path={path}"
+        );
+    }
     Ok(())
 }
 
@@ -465,7 +489,7 @@ pub async fn probe_repo_freshness(
     let cache_opt = store.load_repo_cache(repo_url).await?;
     let local_revision = cache_opt.as_ref().and_then(repo_blob_revision);
     let repo_headers =
-        build_conditional_headers(cache_opt.as_ref().and_then(|c| c.repo_http.as_ref()))?;
+        build_conditional_headers(cache_opt.as_ref().and_then(|c| c.repo_http.as_ref()));
     let repo_id = repo_manifest_id(repo_url);
     let repo_fetch = downloads
         .download_one(repo_id.as_str(), repo_url, repo_headers)
@@ -577,27 +601,22 @@ fn repo_manifest_id(repo_url: &str) -> String {
     seg.to_string()
 }
 
-pub(crate) fn build_conditional_headers(
-    hints: Option<&HttpCacheHints>,
-) -> Result<Option<HeaderMap>> {
-    let (if_none_match, if_modified_since) = hints
-        .map(|h| (h.etag.as_deref(), h.last_modified.as_deref()))
-        .unwrap_or((None, None));
-
+fn build_conditional_headers(hints: Option<&HttpCacheHints>) -> Option<HeaderMap> {
+    let hints = hints?;
     let mut cond = HeaderMap::new();
-    if let Some(v) = if_none_match {
-        cond.insert(
-            IF_NONE_MATCH,
-            HeaderValue::from_str(v).context("bad If-None-Match header value")?,
-        );
+    for (name, value) in [
+        (IF_NONE_MATCH, &hints.etag),
+        (IF_MODIFIED_SINCE, &hints.last_modified),
+    ] {
+        if let Some(value) = value {
+            let Ok(header) = HeaderValue::from_str(value) else {
+                debug!(%name, "ignoring invalid cached HTTP validators");
+                return None;
+            };
+            cond.insert(name, header);
+        }
     }
-    if let Some(v) = if_modified_since {
-        cond.insert(
-            IF_MODIFIED_SINCE,
-            HeaderValue::from_str(v).context("bad If-Modified-Since header value")?,
-        );
-    }
-    Ok((!cond.is_empty()).then_some(cond))
+    (!cond.is_empty()).then_some(cond)
 }
 
 #[cfg(test)]
@@ -982,6 +1001,115 @@ mod tests {
 
         assert_eq!(result.repo.checksum, repo.checksum);
         assert_eq!(store.save_calls(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refetches_truncated_repository_cache_without_validators() {
+        let repo = empty_repo_spec("installed");
+        let body = serde_json::to_string(&repo).unwrap();
+        let app = Router::new().route(
+            "/repo.json",
+            get(move |headers: HeaderMap| async move {
+                assert!(!headers.contains_key(IF_NONE_MATCH));
+                assert!(!headers.contains_key(IF_MODIFIED_SINCE));
+                response_with_headers(StatusCode::OK, body, "\"fixed\"")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/repo.json", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let temporary = tempfile::tempdir().unwrap();
+        let store = FsRepoCacheStore::new(temporary.path());
+        let path = repo_cache_blob_path(temporary.path(), &url);
+        std::fs::write(&path, br#"{"repo_http":{"etag":"stale"}"#).unwrap();
+        let unrelated = repo_cache_blob_path(temporary.path(), "https://example.com/repo.json");
+        std::fs::write(&unrelated, b"other repository").unwrap();
+        let mut installed = sync_repo_metadata(&url, &store, &DownloadService::new_default())
+            .await
+            .unwrap();
+        assert_eq!(installed.repo.checksum, repo.checksum);
+        assert_eq!(
+            installed.repo_http.as_ref().unwrap().etag.as_deref(),
+            Some("\"fixed\"")
+        );
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"other repository");
+        installed.repo_http.as_mut().unwrap().etag = Some("bad\nvalidator".into());
+        store.save_repo_cache(&url, &installed).await.unwrap();
+        sync_repo_metadata(&url, &store, &DownloadService::new_default())
+            .await
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refetches_only_the_invalid_mod_even_when_its_declared_checksum_is_unchanged() {
+        let checksum = "11111111111111111111111111111111";
+        let mut repo = repo_with_required_mod("installed", "Fix", checksum);
+        repo.required_mods.push(swifty_artifacts::RepoMod {
+            mod_name: "other".into(),
+            checksum: md5(checksum),
+            enabled: true,
+        });
+        let (digest, parts) = swifty_artifacts::swifty_file_info_from_bytes("file.txt", b"bytes");
+        let mut broken = empty_mod_manifest("Fix", checksum);
+        broken.files.push(swifty_artifacts::SrfFile {
+            path: "file.txt".into(),
+            length: 5,
+            checksum: md5(checksum),
+            r#type: None,
+            parts,
+        });
+        let body = Arc::new(Mutex::new(serde_json::to_string(&broken).unwrap()));
+        let app = Router::new()
+            .route(
+                "/Fix/mod.srf",
+                get({
+                    let body = body.clone();
+                    move || async move { body.lock().unwrap().clone() }
+                }),
+            )
+            .route("/repo.json", get(repo_json_handler))
+            .with_state(RepoServerState {
+                body: Arc::new(serde_json::to_string(&repo).unwrap()),
+                etag: "\"unchanged\"".into(),
+                conditional_304: true,
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/repo.json", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let prior = make_cache_blob(
+            &url,
+            repo.clone(),
+            Some(manifest_revision(&repo)),
+            Some("\"unchanged\""),
+            BTreeMap::from([
+                (
+                    "fix".into(),
+                    CachedModSrf {
+                        checksum: md5(checksum),
+                        manifest: broken.clone(),
+                    },
+                ),
+                (
+                    "other".into(),
+                    CachedModSrf {
+                        checksum: md5(checksum),
+                        manifest: empty_mod_manifest("other", checksum),
+                    },
+                ),
+            ]),
+        );
+        let store = MockStore::with_cache(prior);
+        let downloads = DownloadService::new_default();
+        assert!(fetch_repo_metadata(&url, &store, &downloads).await.is_err());
+        assert_eq!(store.save_calls(), 0);
+        broken.files[0].checksum = digest;
+        *body.lock().unwrap() = serde_json::to_string(&broken).unwrap();
+        let installed = sync_repo_metadata(&url, &store, &downloads).await.unwrap();
+        assert_eq!(store.save_calls(), 1);
+        assert_eq!(installed.mods["fix"].manifest.files[0].checksum, digest);
+        assert!(installed.mods.contains_key("other"));
         server.abort();
     }
 

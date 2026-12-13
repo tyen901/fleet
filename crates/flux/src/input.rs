@@ -86,8 +86,10 @@ fn request(
             error!(mod_name = name.as_str(), "missing mod manifest in cache");
             anyhow::bail!("missing mod manifest for {name}");
         };
+        if repository.is_none() {
+            swifty_repo::validate_mod_manifest(name, entry.checksum, mod_m)?;
+        }
         for file in &mod_m.files {
-            validate_swifty_file(mod_m, file)?;
             let file_rel = normalize_swifty_file_rel_path(&mod_m.name, &file.path)?;
             let rel = format!("{name}/{file_rel}");
             let object = ObjectPath::parse(&rel)?;
@@ -121,38 +123,6 @@ fn request(
             .map(|s| Arc::new(s) as Arc<dyn Source>)
             .collect(),
     })
-}
-
-fn validate_swifty_file(
-    mod_m: &swifty_artifacts::SrfMod,
-    file: &swifty_artifacts::SrfFile,
-) -> Result<()> {
-    if file.length > 0 {
-        swifty_artifacts::validate_parts_swifty_strict(&file.path, file.length, &file.parts)
-            .with_context(|| {
-                format!(
-                    "invalid swifty parts: mod={} path={}",
-                    mod_m.name, file.path
-                )
-            })?;
-        let derived = swifty_artifacts::file_md5_from_parts(&file.parts);
-        if derived.as_bytes() != file.checksum.as_bytes() {
-            anyhow::bail!(
-                "invalid swifty file checksum: mod={} path={} expected={} derived={}",
-                mod_m.name,
-                file.path,
-                file.checksum.to_hex_upper(),
-                derived.to_hex_upper()
-            );
-        }
-    } else if file.parts.iter().any(|part| part.length > 0) {
-        anyhow::bail!(
-            "invalid swifty parts for empty file: mod={} path={}",
-            mod_m.name,
-            file.path
-        );
-    }
-    Ok(())
 }
 
 fn normalize_swifty_file_rel_path(mod_name: &str, raw_path: &str) -> Result<String> {
