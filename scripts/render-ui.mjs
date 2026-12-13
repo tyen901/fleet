@@ -325,7 +325,6 @@ async function runFlow(client, repo) {
     await client.click(profile + ' [popovertarget]');
     await client.waitFor(`document.querySelector('.profile-actions:popover-open')`, 'open profile actions');
   };
-  await client.capture('02a-profiles-default.png');
   const checkForUpdates = async (profile, capture) => {
     await openActions(profile);
     if (capture) await client.capture(capture);
@@ -339,9 +338,19 @@ async function runFlow(client, repo) {
   };
   const noSyncOnCard = (profile) => `![...document.querySelectorAll(${JSON.stringify(profile + ' .profile-row__buttons button')})]
     .some(button => button.textContent.trim() === 'Sync')`;
-  if (!(await client.evaluate(noSyncOnCard('.profile-row')))) {
-    throw new Error('Unchecked profiles should not show Sync on their cards');
-  }
+  const cardActions = (profile, labels, disabled = []) => `(() => {
+    const row = document.querySelector(${JSON.stringify(profile)});
+    if (!row) return false;
+    const buttons = [...row.querySelectorAll('.profile-row__buttons button')];
+    return !row.querySelector('.task-progress, .operation-reveal, .btn__spinner')
+      && row.querySelector('[popovertarget]')
+      && buttons.map(button => button.textContent.trim()).join(',') === ${JSON.stringify(labels)}
+      && buttons.every(button => button.getClientRects().length
+        && button.disabled === ${JSON.stringify(disabled)}.includes(button.textContent.trim()));
+  })()`;
+  const syncOnly = (profile) => cardActions(profile, 'Sync');
+  await client.waitFor(`${syncOnly(firstProfile)} && ${syncOnly(secondProfile)}`, 'Sync available for both uninstalled profiles');
+  await client.capture('02a-profiles-default.png');
   const nameSelector = JSON.stringify(firstProfile + ' .profile-row__name');
   if (!(await client.evaluate(`document.querySelector(${nameSelector})?.tagName === 'SPAN'`))) {
     throw new Error('Profile title should be display-only');
@@ -351,10 +360,17 @@ async function runFlow(client, repo) {
     throw new Error('Profile title should leave the profile cards open');
   }
   await checkForUpdates(firstProfile, '02k-profiles-check-menu.png');
-  await client.waitFor(checkFailed(firstProfile), 'visible manual check failure');
-  if (!(await client.evaluate(noSyncOnCard(firstProfile)))) {
-    throw new Error('An unavailable source should not show Sync on the card');
-  }
+  await client.waitFor(`${syncOnly(firstProfile)} && ${checkFailed(firstProfile)}`, 'Sync and a visible manual check failure');
+  await openActions(firstProfile);
+  await client.clickText('Retry check', '.profile-actions:popover-open');
+  await client.waitFor(`${syncOnly(firstProfile)} && ${checkFailed(firstProfile)}`, 'Sync remains available after a failed manual retry');
+
+  await checkForUpdates(secondProfile);
+  await repo.waitForManifestRequest();
+  await client.waitFor(syncOnly(secondProfile), 'Sync remains available while the first manifest request is pending');
+  repo.failPendingRequests();
+  await client.waitFor(`${syncOnly(secondProfile)} && ${checkFailed(secondProfile)}`, 'Sync remains available after the held check fails');
+
   await validateFromMenu(firstProfile);
   await client.waitFor(`(() => {
     const notice = [...document.querySelectorAll('.profile-row:first-child .note--bad')]
@@ -835,15 +851,7 @@ async function runFlow(client, repo) {
   await client.capture('02j-profiles-download-patch.png');
   repo.releaseDownload();
   await client.waitFor(`!document.querySelector('.task-progress')`, 'fixture download complete', 20_000);
-  const playActions = (labels, hasServer = true) => `(() => {
-    const row = document.querySelector('${secondProfile}');
-    const buttons = [...row.querySelectorAll('.profile-row__buttons button')];
-    return !row.querySelector('.task-progress, .operation-reveal, .btn__spinner')
-      && row.querySelector('[popovertarget]')
-      && buttons.map(button => button.textContent.trim()).join(',') === ${JSON.stringify(labels)}
-      && buttons.every(button => button.getClientRects().length
-        && button.disabled === (button.textContent.trim() === 'Join' && ${!hasServer}));
-  })()`;
+  const playActions = (labels, hasServer = true) => cardActions(secondProfile, labels, hasServer ? [] : ['Join']);
   const ready = playActions('Launch,Join');
   const updateAvailable = playActions('Update,Launch,Join');
   await client.waitFor(playActions('Launch,Join', false), 'ready profile with Join disabled until a server is available', 20_000);
@@ -921,13 +929,7 @@ async function runFlow(client, repo) {
   await client.setInput(folderInput, installFolder);
   await client.clickText('Create');
   await client.waitFor(`document.querySelector('.profile-row__name')?.textContent.trim() === 'Neptune Unit'`, 'created profile on Profiles');
-  if (!(await client.evaluate(noSyncOnCard(firstProfile)))) {
-    throw new Error('A new profile should only offer file validation in the menu');
-  }
-  await client.waitFor(`document.querySelector('.profile-row [popovertarget]')`, 'new profile actions available');
-  if (await client.evaluate(`document.querySelector('.profile-row__buttons, .profile-row .task-progress') !== null`)) {
-    throw new Error('A new profile without installed content must not show game actions or check progress');
-  }
+  await client.waitFor(`${syncOnly(firstProfile)} && !${checkFailed(firstProfile)}`, 'Sync available for the new profile during its automatic check');
   await openActions();
   await client.clickText('Edit profile', '.profile-actions:popover-open');
   await client.waitFor(`[...document.querySelectorAll('.form-field .field__input')].some(input => input.value === ${JSON.stringify(installFolder)})`, 'saved custom mod install folder');
