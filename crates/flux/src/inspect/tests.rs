@@ -7,6 +7,127 @@ use flux::{Goal, ProtectedNames};
 use relative_path::RelativePath;
 use std::fs;
 
+fn split_request(target: &std::path::Path, parts: &[&[u8]]) -> Request {
+    let name: Arc<RelativePath> = RelativePath::new("split.txt").into();
+    let keys = parts
+        .iter()
+        .map(|part| {
+            let digest = swifty_artifacts::checksum::part_md5_from_bytes(part);
+            flux::Key::new(digest.as_bytes().to_vec(), part.len() as u64).unwrap()
+        })
+        .collect();
+    let goal = Goal::new(
+        PROFILE_ID,
+        vec![(name, flux::Recipe::new(keys).unwrap())],
+        vec![],
+    )
+    .unwrap()
+    .with_protected_names(ProtectedNames::new([FLEET_DIRECTORY]).unwrap())
+    .unwrap();
+    Request {
+        goal,
+        target: target.to_owned(),
+        sources: vec![],
+        verifier: Arc::new(SwiftyVerifier),
+        local: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn verifies_known_files_at_declared_part_boundaries() {
+    let target = tempfile::tempdir().unwrap();
+    fs::write(target.path().join("split.txt"), b"abcdef").unwrap();
+    let request = split_request(target.path(), &[b"abc", b"def"]);
+    assert!(prepare(
+        request.clone(),
+        CancellationToken::new(),
+        Default::default(),
+        InventoryPolicy::Preserve,
+    )
+    .await
+    .unwrap()
+    .is_none());
+    for _ in 0..2 {
+        assert!(verify(
+            request.clone(),
+            CancellationToken::new(),
+            Default::default()
+        )
+        .await
+        .unwrap());
+        assert!(check(request.clone(), CancellationToken::new())
+            .await
+            .unwrap());
+    }
+}
+
+#[tokio::test]
+async fn verified_mismatch_takes_precedence_over_cached_digest() {
+    let target = tempfile::tempdir().unwrap();
+    let path = target.path().join("split.txt");
+    fs::write(&path, b"abczzz").unwrap();
+    let request = split_request(target.path(), &[b"abc", b"def"]);
+    let (relative, expected) = request.goal.files().first_key_value().unwrap();
+    let stamp = flux::Stamp::from_file(&fs::File::open(path).unwrap()).unwrap();
+    {
+        let root = scanner::root(target.path(), false).unwrap();
+        let inventory = Inventory::open(&root, Mode::Prepare(InventoryPolicy::Preserve)).unwrap();
+        inventory
+            .update(
+                &Files::from([(
+                    relative.clone(),
+                    LocalFile {
+                        stamp,
+                        recipe: expected.clone(),
+                    },
+                )]),
+                None,
+            )
+            .unwrap();
+    }
+    let cancel = CancellationToken::new();
+    assert!(check(request.clone(), cancel.clone()).await.unwrap());
+    assert!(!verify(request.clone(), cancel.clone(), Default::default())
+        .await
+        .unwrap());
+    assert!(!check(request, cancel).await.unwrap());
+}
+
+#[tokio::test]
+async fn changed_part_boundaries_keep_valid_prior_donors() {
+    let target = tempfile::tempdir().unwrap();
+    let path = target.path().join("split.txt");
+    fs::write(&path, b"abcde").unwrap();
+    let cancel = CancellationToken::new();
+    assert!(prepare(
+        split_request(target.path(), &[b"abc", b"de"]),
+        cancel.clone(),
+        Default::default(),
+        InventoryPolicy::Preserve,
+    )
+    .await
+    .unwrap()
+    .is_none());
+    let reordered = split_request(target.path(), &[b"de", b"abc"]);
+    assert!(
+        !verify(reordered.clone(), cancel.clone(), Default::default())
+            .await
+            .unwrap()
+    );
+    let prepared = prepare(
+        reordered,
+        cancel,
+        Default::default(),
+        InventoryPolicy::Preserve,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let outcome = prepared.materialize(Default::default()).0.await.unwrap();
+    assert_eq!(outcome.fetched_bytes, 0);
+    assert_eq!(fs::read(path).unwrap(), b"deabc");
+}
+
 #[tokio::test]
 async fn cold_donor_and_warm_deletion_only_sync_account_for_local_reads() {
     let dir = tempfile::tempdir().unwrap();

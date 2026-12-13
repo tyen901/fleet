@@ -1,11 +1,15 @@
 use super::{Files, InspectionError, InventoryPolicy, Mode, Result, ScanProgress};
-use crate::{input::FLEET_DIRECTORY, inventory::Inventory, profile::read_recipe};
+use crate::{
+    input::FLEET_DIRECTORY,
+    inventory::Inventory,
+    profile::{read_manifest_parts, read_recipe},
+};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use flux::{Goal, LocalFile, Stamp};
+use flux::{Goal, Key, LocalFile, Recipe, Stamp};
 use relative_path::RelativePath;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -28,6 +32,7 @@ struct Inspection<'a> {
     cancel: &'a CancellationToken,
     progress: &'a ScanProgress,
     cached: redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    wanted: Option<HashSet<Key>>,
     files: Files,
     changed: Files,
     pending: Vec<(Arc<RelativePath>, Stamp)>,
@@ -65,6 +70,13 @@ fn open_parent(root: &Dir, parent: Option<&RelativePath>) -> io::Result<Dir> {
     Ok(dir)
 }
 
+fn same_part_lengths(left: &Recipe, right: &Recipe) -> bool {
+    left.keys()
+        .iter()
+        .map(Key::length)
+        .eq(right.keys().iter().map(Key::length))
+}
+
 impl Inspection<'_> {
     fn checkpoint(&mut self) -> Result<()> {
         if self.changed.is_empty() {
@@ -91,6 +103,15 @@ impl Inspection<'_> {
             }
             result => result?,
         };
+        if let (Mode::Prepare(_), Some(observed), Some(expected)) =
+            (self.mode, &recipe, self.goal.files().get(path))
+        {
+            if observed.length() == expected.length() && !same_part_lengths(observed, expected) {
+                // The stamp is still valid, but the old observation cannot answer
+                // whether the file matches the new part layout.
+                return Ok(None);
+            }
+        }
         Ok(recipe.map(|recipe| LocalFile {
             stamp: stamp.clone(),
             recipe,
@@ -115,16 +136,55 @@ impl Inspection<'_> {
             cancel: self.cancel,
             progress: self.progress,
         };
-        let recipe = read_recipe(path, stamp.length(), &mut reader);
+        let expected = self.goal.files().get(path);
+        let recipe = match expected {
+            Some(expected) if expected.length() == stamp.length() => {
+                read_manifest_parts(&mut reader, expected)
+            }
+            _ => read_recipe(path, stamp.length(), &mut reader),
+        };
         if self.cancel.is_cancelled() {
             return Err(flux::Error::Cancelled.into());
         }
-        let recipe = recipe?;
+        let mut recipe = recipe?;
         if recipe.length() != stamp.length()
             || Stamp::from_file(&file)? != stamp
             || Stamp::from_file(&open_file(dir, name)?)? != stamp
         {
             return Err(flux::Error::Conflict(format!("changed during scan: {path}")).into());
+        }
+        if let Some(expected) =
+            expected.filter(|expected| *expected != &recipe && expected.length() == stamp.length())
+        {
+            // A previous layout can still supply parts to the new goal, even
+            // when its new boundaries cut across those parts.
+            match Inventory::lookup(&self.cached, path, &stamp) {
+                Ok(Some(previous)) if !same_part_lengths(&previous, expected) => {
+                    let wanted = self.wanted.get_or_insert_with(|| {
+                        self.goal
+                            .files()
+                            .values()
+                            .flat_map(|file| file.keys())
+                            .cloned()
+                            .collect()
+                    });
+                    let reusable_bytes = |recipe: &Recipe| -> u64 {
+                        recipe
+                            .keys()
+                            .iter()
+                            .filter(|key| wanted.contains(*key))
+                            .collect::<HashSet<_>>()
+                            .into_iter()
+                            .map(Key::length)
+                            .sum()
+                    };
+                    if reusable_bytes(&previous) > reusable_bytes(&recipe) {
+                        recipe = previous;
+                    }
+                }
+                Ok(_) | Err(InspectionError::InventoryCorrupt(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         let observed = LocalFile { stamp, recipe };
         self.pending_bytes = self.pending_bytes.saturating_add(observed.stamp.length());
@@ -340,6 +400,7 @@ pub(super) fn observe(
         cancel,
         progress,
         cached: inventory.reader()?,
+        wanted: None,
         files: Files::new(),
         changed: Files::new(),
         pending: Vec::new(),

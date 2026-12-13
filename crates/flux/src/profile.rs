@@ -2,7 +2,8 @@ use std::io::Read;
 
 use flux::{ContentVerifier, Error, Key, ProfileId, Recipe, Result, Validator};
 use swifty_artifacts::{
-    Md5Digest, SrfPart, SwiftyStreamingPartScanner, SwiftyStreamingPartValidator,
+    checksum::part_md5_from_reader, Md5Digest, SrfPart, SwiftyStreamingPartScanner,
+    SwiftyStreamingPartValidator,
 };
 
 use relative_path::RelativePath;
@@ -10,6 +11,16 @@ pub(super) const PROFILE_ID: ProfileId = *b"fleet-swifty-md5-profile-v1.0000";
 const SCAN_BUFFER: usize = 64 * 1024;
 
 pub(super) struct SwiftyVerifier;
+
+pub(super) fn read_manifest_parts(reader: &mut impl Read, recipe: &Recipe) -> Result<Recipe> {
+    let mut buffer = [0u8; SCAN_BUFFER];
+    let mut keys = Vec::with_capacity(recipe.keys().len());
+    for part in recipe.keys() {
+        let digest = part_md5_from_reader(reader, part.length(), &mut buffer)?;
+        keys.push(Key::new(digest.as_bytes().to_vec(), part.length())?);
+    }
+    Recipe::new(keys)
+}
 
 pub(super) fn read_recipe(
     path: &RelativePath,
