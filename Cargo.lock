@@ -1975,7 +1975,7 @@ dependencies = [
 [[package]]
 name = "flux"
 version = "0.1.0"
-source = "git+https://github.com/tyen901/flux.git?rev=3cd25d444c21dfcf964a339fae86b8efb198edcf#3cd25d444c21dfcf964a339fae86b8efb198edcf"
+source = "git+https://github.com/tyen901/flux.git?rev=4dc9bef31270651f7de0eeb749d68ac8c44d72bb#4dc9bef31270651f7de0eeb749d68ac8c44d72bb"
 dependencies = [
  "blake3",
  "cap-fs-ext",

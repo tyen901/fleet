@@ -26,7 +26,7 @@ fleet-arma3              = { path = "crates/arma3" }
 # Pinned external dependencies
 swifty_artifacts       = { git = "https://github.com/tyen901/swifty-artifacts.git", package = "swifty_artifacts", tag = "v0.2.1" }
 
-flux                    = { git = "https://github.com/tyen901/flux.git", rev = "3cd25d444c21dfcf964a339fae86b8efb198edcf" }
+flux                    = { git = "https://github.com/tyen901/flux.git", rev = "4dc9bef31270651f7de0eeb749d68ac8c44d72bb" }
 relative-path           = "2.0.3"
 
 # Async runtime, HTTP, and server framework
