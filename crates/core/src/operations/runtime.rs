@@ -125,7 +125,7 @@ impl OperationRuntime {
 
         let rt = self.clone();
         tokio::spawn(async move {
-            let mut out = match operation {
+            let mut out: Result<CompletedOperation, ApiError> = match operation {
                 #[cfg(feature = "flux")]
                 OperationKind::Check => {
                     check::check(&profile, &state_root, publisher.clone(), cancel.clone()).await
