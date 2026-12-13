@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-const EXAMPLE_MOD_NAME: &str = "@fleet-example";
+const EXAMPLE_MOD_NAME: &str = "@Fleet-Example";
+const DISABLED_MOD_NAME: &str = "@disabled";
 const EXAMPLE_FILE_REL: &str = "addons\\hello.txt";
 pub fn initial_file() -> &'static [u8] {
     static DATA: OnceLock<Vec<u8>> = OnceLock::new();
@@ -99,6 +100,13 @@ impl ExampleSwiftyRepoServer {
             .load(Ordering::Relaxed)
     }
 
+    pub fn disabled_mod_requests(&self) -> usize {
+        self.repos
+            .iter()
+            .map(|repo| repo.disabled_mod_requests.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn publish_update(&self) {
         self.revision.store(1, Ordering::Release);
     }
@@ -125,6 +133,7 @@ struct ExampleSwiftyRepo {
     payloads: BTreeMap<String, &'static [u8]>,
     served: AtomicUsize,
     gets: AtomicUsize,
+    disabled_mod_requests: AtomicUsize,
 }
 
 impl ExampleSwiftyRepo {
@@ -143,7 +152,11 @@ impl ExampleSwiftyRepo {
                 checksum: mod_checksum,
                 enabled: true,
             }],
-            optional_mods: vec![],
+            optional_mods: vec![swifty_artifacts::RepoMod {
+                mod_name: DISABLED_MOD_NAME.into(),
+                checksum: swifty_artifacts::Md5Digest::default(),
+                enabled: false,
+            }],
             icon_image_path: None,
             icon_image_checksum: None,
             repo_image_path: None,
@@ -183,11 +196,15 @@ impl ExampleSwiftyRepo {
             payloads,
             served: AtomicUsize::new(0),
             gets: AtomicUsize::new(0),
+            disabled_mod_requests: AtomicUsize::new(0),
         }
     }
 
     fn response(&self, request: &str, repo_available: bool) -> Vec<u8> {
         let request = HttpRequest::parse(request);
+        if request.path == format!("/{DISABLED_MOD_NAME}/mod.srf") {
+            self.disabled_mod_requests.fetch_add(1, Ordering::Relaxed);
+        }
         let payload = self.payloads.get(&request.path);
         let (status, content_type, body) = match request.path.as_str() {
             "/repo.json" if !repo_available => (
@@ -200,7 +217,7 @@ impl ExampleSwiftyRepo {
                 "application/json",
                 self.repo_json.as_slice().to_vec(),
             ),
-            "/@fleet-example/mod.srf" => (
+            path if path == format!("/{EXAMPLE_MOD_NAME}/mod.srf") => (
                 "200 OK",
                 "application/json",
                 self.mod_srf.as_slice().to_vec(),

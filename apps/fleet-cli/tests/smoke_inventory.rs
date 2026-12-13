@@ -336,6 +336,7 @@ fn run_local_swifty_repo_sync_flow(profile_id: &str) {
     );
 
     assert_eq!(fs::read(&protected).unwrap(), b"retained");
+    assert_eq!(server.disabled_mod_requests(), 0);
     let inventory_db = fs::read_dir(dest_root.join(".fleet"))
         .unwrap()
         .filter_map(Result::ok)

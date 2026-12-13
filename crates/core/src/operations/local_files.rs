@@ -100,7 +100,7 @@ pub(crate) async fn inspect(
     Ok(LocalInspection {
         report: report(profile, verification_kind, health),
         servers,
-        mod_names: swifty_repo::collect_enabled_mod_names(repo),
+        mod_names: swifty_repo::collect_enabled_mod_names(&repo),
     })
 }
 

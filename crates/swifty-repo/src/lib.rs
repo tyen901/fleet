@@ -207,14 +207,17 @@ pub fn repo_blob_revision(cache: &RepoCacheBlob) -> Option<String> {
     None
 }
 
-pub fn collect_enabled_mod_names(repo: swifty_artifacts::RepoSpec) -> Vec<String> {
-    let mut names: Vec<String> = repo
-        .required_mods
-        .into_iter()
-        .chain(repo.optional_mods)
+pub fn enabled_mods(
+    repo: &swifty_artifacts::RepoSpec,
+) -> impl Iterator<Item = &swifty_artifacts::RepoMod> {
+    repo.required_mods
+        .iter()
+        .chain(&repo.optional_mods)
         .filter(|m| m.enabled)
-        .map(|m| m.mod_name)
-        .collect();
+}
+
+pub fn collect_enabled_mod_names(repo: &swifty_artifacts::RepoSpec) -> Vec<String> {
+    let mut names: Vec<String> = enabled_mods(repo).map(|m| m.mod_name.clone()).collect();
     names.sort();
     names
 }
@@ -300,15 +303,9 @@ pub async fn sync_repo_metadata(
     }
 
     // Step C: build remote mod checksum view
-    let mut remote_mods: BTreeMap<String, swifty_artifacts::Md5Digest> = BTreeMap::new();
-    for m in remote_repo
-        .required_mods
-        .iter()
-        .chain(remote_repo.optional_mods.iter())
-    {
-        let key = m.mod_name.to_ascii_lowercase();
-        remote_mods.insert(key, m.checksum);
-    }
+    let remote_mods: BTreeMap<_, _> = enabled_mods(&remote_repo)
+        .map(|m| (m.mod_name.to_ascii_lowercase(), m))
+        .collect();
     debug!(
         repo_url,
         required = remote_repo.required_mods.len(),
@@ -319,11 +316,11 @@ pub async fn sync_repo_metadata(
 
     // Step D: plan which mods to fetch
     let mut mods_to_fetch: Vec<String> = Vec::new();
-    for (k, checksum) in &remote_mods {
+    for (k, desired) in &remote_mods {
         match cache.mods.get(k) {
             None => mods_to_fetch.push(k.clone()),
             Some(existing) => {
-                if existing.checksum != *checksum {
+                if existing.checksum != desired.checksum {
                     mods_to_fetch.push(k.clone())
                 }
             }
@@ -363,8 +360,9 @@ pub async fn sync_repo_metadata(
         cache_dirty = true;
         let mut specs = Vec::with_capacity(mods_to_fetch.len());
         for k in &mods_to_fetch {
-            let url =
-                mod_srf_url(repo_url, k).with_context(|| format!("resolve URL for mod {k}"))?;
+            let name = &remote_mods[k].mod_name;
+            let url = mod_srf_url(repo_url, name)
+                .with_context(|| format!("resolve URL for mod {name}"))?;
 
             specs.push(DownloadSpec {
                 id: format!("mod:{k}"),
@@ -432,7 +430,7 @@ pub async fn sync_repo_metadata(
 
 fn cache_parsed_mod_srf(
     (expected_name, bytes_len, parsed): (String, usize, swifty_artifacts::SrfMod),
-    remote_mods: &BTreeMap<String, swifty_artifacts::Md5Digest>,
+    remote_mods: &BTreeMap<String, &swifty_artifacts::RepoMod>,
     cache: &mut RepoCacheBlob,
     output_mods: &mut BTreeMap<String, swifty_artifacts::SrfMod>,
 ) -> Result<()> {
@@ -446,14 +444,17 @@ fn cache_parsed_mod_srf(
     if name != expected_name {
         anyhow::bail!("mod.srf name {name} does not match requested mod {expected_name}");
     }
-    let expected_checksum = remote_mods.get(&name).context("missing remote checksum")?;
-    if &parsed.checksum != expected_checksum {
+    let expected_checksum = remote_mods
+        .get(&name)
+        .context("missing remote checksum")?
+        .checksum;
+    if parsed.checksum != expected_checksum {
         anyhow::bail!("checksum mismatch for mod {name}");
     }
     cache.mods.insert(
         name.clone(),
         CachedModSrf {
-            checksum: *expected_checksum,
+            checksum: expected_checksum,
             manifest: parsed.clone(),
         },
     );

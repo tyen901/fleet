@@ -80,23 +80,16 @@ fn request(
     mut repository: Option<Repository>,
 ) -> Result<Request> {
     let mut files = Vec::new();
-    let ordered_mod_names = repo
-        .required_mods
-        .iter()
-        .chain(repo.optional_mods.iter())
-        .filter(|mod_m| mod_m.enabled)
-        .map(|mod_m| mod_m.mod_name.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-
-    for name in ordered_mod_names {
-        let Some(mod_m) = mods.get(&name) else {
+    for entry in swifty_repo::enabled_mods(repo) {
+        let name = &entry.mod_name;
+        let Some(mod_m) = mods.get(&name.to_ascii_lowercase()) else {
             error!(mod_name = name.as_str(), "missing mod manifest in cache");
             anyhow::bail!("missing mod manifest for {name}");
         };
         for file in &mod_m.files {
             validate_swifty_file(mod_m, file)?;
             let file_rel = normalize_swifty_file_rel_path(&mod_m.name, &file.path)?;
-            let rel = format!("{}/{}", mod_m.name, file_rel);
+            let rel = format!("{name}/{file_rel}");
             let object = ObjectPath::parse(&rel)?;
             let mut keys = Vec::with_capacity(file.parts.len());
             for part in file.parts.iter().filter(|part| part.length > 0) {
